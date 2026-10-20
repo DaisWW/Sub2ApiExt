@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/DaisWW/Sub2ApiExt/monitoring/internal/model"
 	"github.com/DaisWW/Sub2ApiExt/monitoring/internal/monitor"
@@ -109,16 +110,35 @@ func (s *Server) usageRanking(w http.ResponseWriter, r *http.Request) {
 func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimSpace(r.URL.Query().Get("target"))
 	if !validTargetKey(key) {
-		writeError(w, http.StatusBadRequest, "target must be account:<id> or group:<id>")
+		writeError(w, http.StatusBadRequest, "target must be account:<id>, group:<id>, or group:unassigned")
 		return
 	}
 	limit := boundedQueryInt(r, "limit", 240, 1, 1000)
-	items, err := s.service.History(r.Context(), key, limit)
+	start, end, err := historyWindow(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "start_at and end_at must be RFC3339 timestamps defining a window of at most 31 days")
+		return
+	}
+	history, err := s.service.History(r.Context(), key, limit, start, end)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "历史数据暂时不可用")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"target": key, "items": items})
+	writeJSON(w, http.StatusOK, history)
+}
+
+func historyWindow(r *http.Request) (time.Time, time.Time, error) {
+	startValue, endValue := r.URL.Query().Get("start_at"), r.URL.Query().Get("end_at")
+	if startValue == "" && endValue == "" {
+		end := time.Now().UTC()
+		return end.Add(-24 * time.Hour), end, nil
+	}
+	start, startErr := time.Parse(time.RFC3339, startValue)
+	end, endErr := time.Parse(time.RFC3339, endValue)
+	if startErr != nil || endErr != nil || !start.Before(end) || end.Sub(start) > 31*24*time.Hour {
+		return time.Time{}, time.Time{}, errors.New("invalid history window")
+	}
+	return start.UTC(), end.UTC(), nil
 }
 
 func (s *Server) alerts(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +192,9 @@ func normalizeFrameAncestors(value string) string {
 }
 
 func validTargetKey(key string) bool {
+	if key == "group:unassigned" {
+		return true
+	}
 	kind, value, found := strings.Cut(key, ":")
 	if !found || (kind != model.KindAccount && kind != model.KindGroup) {
 		return false
@@ -187,7 +210,8 @@ func validTargetKey(key string) bool {
 			return false
 		}
 	}
-	return len(value) == 1 || value[0] != '0'
+	_, err := strconv.ParseInt(value, 10, 64)
+	return err == nil && (len(value) == 1 || value[0] != '0')
 }
 
 func queryInt(r *http.Request, name string, fallback int) int {

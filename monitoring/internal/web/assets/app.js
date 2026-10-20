@@ -9,7 +9,7 @@ document.documentElement.classList.toggle('iframe-embedded', window.self !== win
 let dashboard;
 const history = new HistoryDialog();
 dashboard = new DashboardPanel((target, name) => history.open(target, name));
-const usage = new UsagePanel();
+const usage = new UsagePanel((target, name, options) => history.open(target, name, options));
 const alerts = new AlertCenter();
 let activePanel = 'dashboard';
 const tabButtons = [...document.querySelectorAll('[data-monitor-tab]')];

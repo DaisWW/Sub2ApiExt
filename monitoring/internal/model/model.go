@@ -158,6 +158,21 @@ type ProbeResult struct {
 	Source       string    `json:"source"`
 }
 
+type History struct {
+	Target   string                `json:"target"`
+	StartAt  time.Time             `json:"start_at"`
+	EndAt    time.Time             `json:"end_at"`
+	Items    []ProbeResult         `json:"items"`
+	Requests int64                 `json:"requests"`
+	Accounts []AccountRequestUsage `json:"accounts"`
+}
+
+type AccountRequestUsage struct {
+	AccountID   *int64 `json:"account_id,omitempty"`
+	AccountName string `json:"account_name"`
+	Requests    int64  `json:"requests"`
+}
+
 type MetricStats struct {
 	FastestMs *int     `json:"fastest_ms,omitempty"`
 	MedianMs  *float64 `json:"median_ms,omitempty"`

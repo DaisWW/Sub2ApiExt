@@ -42,7 +42,24 @@ export class UsagePanel {
   shareMetrics = { model: 'tokens', group: 'tokens' };
   #requests = new LatestRequest();
 
-  constructor() {
+  constructor(openHistory = () => {}) {
+    const openGroupHistory = (event) => {
+      const target = event.target.closest('[data-history-target]');
+      if (!target || !this.usage) return;
+      if (event.type === 'keydown') {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+      }
+      openHistory(target.dataset.historyTarget, target.dataset.name, {
+        startAt: this.usage.start_at,
+        endAt: this.usage.end_at,
+        periodLabel: this.usage.period_label
+      });
+    };
+    ['#usageEntityCardList', '#groupDonutLayout'].forEach((selector) => {
+      $(selector).addEventListener('click', openGroupHistory);
+      $(selector).addEventListener('keydown', openGroupHistory);
+    });
     $('#usageBarChart').closest('.bar-chart-wrap')?.addEventListener('wheel', isolateChartWheel, { passive: false });
     document.querySelectorAll('[data-share-metric]').forEach((button) => {
       button.addEventListener('click', () => this.setShareMetric(button.dataset.shareKind, button.dataset.shareMetric, button));
@@ -341,12 +358,15 @@ function renderUsageCard(item, kind) {
   const nonTokenCost = nonNegativeNumber(item?.non_token_cost);
   const kindLabel = kind === 'group' ? '分组' : '账户';
   const kindClass = kind === 'group' ? ' group-usage-card' : '';
+  const historyAttributes = kind === 'group'
+    ? ` role="button" tabindex="0" data-history-target="${escapeHTML(item.key)}" data-name="${escapeHTML(name)}" aria-label="${escapeHTML(name)}，查看请求详情"`
+    : '';
   const costLabel = kind === 'group' ? '分组收费' : '账户成本';
   const multiplierLabel = kind === 'group' ? '分组有效倍率' : '账户有效倍率';
   const multiplierTitle = `${costLabel} / 标准原始成本，按所选窗口的历史请求加权计算`;
   const context = item?.context || '';
   const priority = kind === 'account' ? priorityValue(item?.priority) : null;
-  return `<article class="usage-entity-card${kindClass}">
+  return `<article class="usage-entity-card${kindClass}"${historyAttributes}>
     <div class="usage-card-head">
       <div class="usage-card-title">
         <span>${escapeHTML(kindLabel)}</span>
@@ -374,13 +394,13 @@ function renderUsageCard(item, kind) {
       <div title="${multiplierTitle}"><span>${multiplierLabel}</span><strong>${formatMultiplier(item?.effective_rate_multiplier)}</strong></div>
     </div>
     <div class="usage-card-foot">
-      <span>${formatCount(requests)} 次请求</span>
+      <span>${formatCount(requests)} 次请求${kind === 'group' ? ' · 查看请求 →' : ''}</span>
       <span>缓存分母 ${formatTokens(denominator)} · ${formatTokens(totalTokens)} Tokens</span>
     </div>
   </article>`;
 }
 
-function renderShareDonut(containerId, sourceItems, summary, emptyText, itemLabel, metric) {
+export function renderShareDonut(containerId, sourceItems, summary, emptyText, itemLabel, metric) {
   const container = $(`#${containerId}`);
   const sliceTotal = shareSliceTotal(summary, metric);
   const total = shareMetricValue(summary, metric);
@@ -403,7 +423,7 @@ function renderShareDonut(containerId, sourceItems, summary, emptyText, itemLabe
       <svg class="donut-svg" viewBox="0 0 100 100" aria-hidden="true" focusable="false">${slices.join('')}</svg>
       <div class="donut-hole"><strong>${formatShareValue(total, metric)}</strong><span>${shareMetricLabel(metric)}</span></div>
     </div>
-    <div class="donut-legend">${items.map((item, index) => renderLegendItem(item, sliceTotal, index, tooltipId, metric)).join('')}</div>
+    <div class="donut-legend">${items.map((item, index) => renderLegendItem(item, sliceTotal, index, tooltipId, metric, containerId === 'groupDonutLayout')).join('')}</div>
     <div class="chart-tooltip" id="${tooltipId}" role="tooltip" hidden></div>`;
   bindChartTooltip(container, '[data-chart-tooltip]', $(`#${tooltipId}`));
 }
@@ -417,13 +437,14 @@ function shareItems(sourceItems, summary, metric) {
     .sort((left, right) => shareMetricValue(right, metric) - shareMetricValue(left, metric)
       || String(left.name || left.key || '').localeCompare(String(right.name || right.key || ''), 'zh-CN'))
     .map((item) => ({
+      key: item.key,
       name: item.name || item.key || '未命名',
       value: shareMetricValue(item, metric),
       sliceValue: shareSliceValue(item, metric),
       context: item?.context || ''
     }));
   const minimumSliceValue = sliceTotal * minimumDonutPercent / 100;
-  const items = ranked.slice(0, 7).filter((item) => item.sliceValue >= minimumSliceValue);
+  const items = metric === 'requests' ? ranked : ranked.slice(0, 7).filter((item) => item.sliceValue >= minimumSliceValue);
   const shown = items.reduce((sum, item) => sum + item.sliceValue, 0);
   const remainder = Math.max(sliceTotal - shown, 0);
   if (remainder > 0) {
@@ -473,10 +494,13 @@ function donutSlicePath(percent, offset) {
     A ${innerRadius} ${innerRadius} 0 ${largeArc} 0 ${point(innerRadius, startAngle)} Z`;
 }
 
-function renderLegendItem(item, total, index, tooltipId, metric) {
+function renderLegendItem(item, total, index, tooltipId, metric, groupHistory) {
   const percent = total ? item.sliceValue * 100 / total : 0;
   const label = shareTooltipLabel(item, total, metric);
-  return `<div class="legend-item" tabindex="0" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}"
+  const historyAttributes = groupHistory && item.key
+    ? ` role="button" data-history-target="${escapeHTML(item.key)}" data-name="${escapeHTML(item.name)}"`
+    : '';
+  return `<div class="legend-item" tabindex="0" title="${escapeHTML(label)}" aria-label="${escapeHTML(label)}"${historyAttributes}
     data-chart-tooltip="${escapeHTML(label)}" aria-describedby="${tooltipId}">
     <i style="background:${donutColors[index % donutColors.length]}"></i>
     <span class="legend-copy"><strong>${escapeHTML(item.name)}</strong>${item.context ? `<small>${escapeHTML(item.context)}</small>` : ''}</span><b>${formatShareValue(item.value, metric)}</b><em>${percent.toFixed(1)}%</em>
@@ -484,7 +508,7 @@ function renderLegendItem(item, total, index, tooltipId, metric) {
 }
 
 function shareMetricValue(item, metric) {
-  const field = metric === 'cost' ? 'total_cost' : 'total_tokens';
+  const field = metric === 'requests' ? 'requests' : metric === 'cost' ? 'total_cost' : 'total_tokens';
   return nonNegativeNumber(item?.[field]);
 }
 
@@ -497,11 +521,13 @@ function shareSliceValue(item, metric) {
 }
 
 function shareMetricLabel(metric) {
+  if (metric === 'requests') return '请求数';
   if (metric === 'cost') return '成本';
   return 'Tokens';
 }
 
 function formatShareValue(value, metric) {
+  if (metric === 'requests') return formatCount(value);
   if (metric === 'tokens') return formatTokens(value);
   const amount = Math.max(0, Number(value || 0));
   if (amount >= 1e6) return `$${(amount / 1e6).toFixed(2)}M`;
@@ -512,6 +538,7 @@ function formatShareValue(value, metric) {
 }
 
 function formatShareDetail(value, metric) {
+  if (metric === 'requests') return `${formatCount(value)} 次请求`;
   if (metric === 'cost') return formatUSD(value);
   return `${formatTokens(value)} Tokens`;
 }

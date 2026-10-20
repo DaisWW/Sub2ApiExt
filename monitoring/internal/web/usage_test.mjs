@@ -60,3 +60,49 @@ test('account costs and group charges stay distinct when switching cards', () =>
   assert.match(cards.innerHTML, /0\.1000×/);
   assert.doesNotMatch(cards.innerHTML, /账户成本|账户有效倍率/);
 });
+
+test('group cards and distribution entries open requests using the loaded usage window', () => {
+  const elements = new Map();
+  const element = (selector) => {
+    if (!elements.has(selector)) {
+      const listeners = new Map();
+      const classes = new Set();
+      elements.set(selector, {
+        innerHTML: '', listeners,
+        classList: {
+          toggle(name, enabled) { if (enabled) classes.add(name); else classes.delete(name); },
+          contains(name) { return classes.has(name); }
+        },
+        style: { setProperty() {} },
+        addEventListener(type, listener) { listeners.set(type, listener); },
+        setAttribute() {}, closest() { return null; },
+        querySelector() { return null; }, querySelectorAll() { return []; }
+      });
+    }
+    return elements.get(selector);
+  };
+  globalThis.document = { querySelector: element, querySelectorAll() { return []; } };
+  const opened = [];
+  const panel = new UsagePanel((...args) => opened.push(args));
+  panel.usage = {
+    start_at: '2026-10-18T00:00:00Z', end_at: '2026-10-19T00:00:00Z', period_label: '昨天',
+    summary: { total_tokens: 100, total_cost: 1 },
+    groups: [{ key: 'group:unassigned', name: '未分组', total_tokens: 100, total_cost: 1 }]
+  };
+  panel.render();
+  assert.match(element('#usageEntityCardList').innerHTML, /role="button" tabindex="0" data-history-target="group:unassigned"/);
+  assert.match(element('#groupDonutLayout').innerHTML, /role="button" data-history-target="group:unassigned"/);
+  panel.setPeriod('today');
+  const target = { closest() { return { dataset: { historyTarget: 'group:unassigned', name: '未分组' } }; } };
+  element('#usageEntityCardList').listeners.get('click')({ type: 'click', target });
+  let prevented = false;
+  element('#groupDonutLayout').listeners.get('keydown')({ type: 'keydown', key: 'Enter', target, preventDefault() { prevented = true; } });
+  element('#groupDonutLayout').listeners.get('keydown')({ type: 'keydown', key: 'Escape', target });
+  assert.equal(prevented, true);
+  assert.equal(opened.length, 2);
+  for (const args of opened) {
+    assert.deepEqual(args, ['group:unassigned', '未分组', {
+      startAt: panel.usage.start_at, endAt: panel.usage.end_at, periodLabel: '昨天'
+    }]);
+  }
+});

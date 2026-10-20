@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -15,7 +16,14 @@ WITH authorized_target AS (
            last_channel_error_at, last_channel_error_class,
            last_channel_error_status_code, last_channel_error_resolved_at
     FROM monitoring_targets
-    WHERE target_key = $1 AND active = TRUE
+    WHERE target_key = $1 AND active = TRUE AND kind = 'account'
+    UNION ALL
+    SELECT $1, 'group',
+           CASE WHEN SPLIT_PART($1, ':', 2) = 'unassigned' THEN NULL
+                ELSE SPLIT_PART($1, ':', 2)::bigint END,
+           NULL::timestamptz, NULL::timestamptz, NULL::text,
+           NULL::integer, NULL::timestamptz
+    WHERE SPLIT_PART($1, ':', 1) = 'group'
 ), account_error_events AS (
     SELECT auth.target_key, auth.entity_id AS account_id,
            auth.last_channel_error_at AS created_at,
@@ -24,12 +32,12 @@ WITH authorized_target AS (
     FROM authorized_target auth
     WHERE auth.kind = 'account'
       AND auth.last_channel_error_at IS NOT NULL
-      AND auth.last_channel_error_at >= NOW() - INTERVAL '24 hours'
+      AND auth.last_channel_error_at >= $3 AND auth.last_channel_error_at < $4
       AND (auth.source_updated_at IS NULL
            OR auth.last_channel_error_at >= auth.source_updated_at - INTERVAL '2 minutes')
       AND (auth.last_channel_error_resolved_at IS NULL
            OR auth.last_channel_error_at > auth.last_channel_error_resolved_at)
-), combined AS (
+), combined AS NOT MATERIALIZED (
 SELECT monitoring_checks.target_key, monitoring_checks.kind, monitoring_checks.entity_id, monitoring_checks.group_id,
        NULL::bigint AS account_id, '' AS account_name,
        monitoring_checks.status, monitoring_checks.health_reason, monitoring_checks.latency_ms, monitoring_checks.first_byte_ms,
@@ -37,7 +45,7 @@ SELECT monitoring_checks.target_key, monitoring_checks.kind, monitoring_checks.e
        monitoring_checks.checked_at, monitoring_checks.source
 FROM monitoring_checks
 JOIN authorized_target auth ON auth.target_key = monitoring_checks.target_key
-WHERE monitoring_checks.checked_at >= NOW() - INTERVAL '24 hours'
+WHERE monitoring_checks.checked_at >= $3 AND monitoring_checks.checked_at < $4
   AND auth.kind = 'account'
   AND monitoring_checks.source IN ('probe', 'request_error')
 UNION ALL
@@ -56,9 +64,9 @@ JOIN authorized_target auth ON TRUE
 WHERE auth.kind = 'account'
   AND auth.entity_id = usage_logs.account_id
   AND usage_logs.actual_cost > 0
-  AND usage_logs.created_at >= NOW() - INTERVAL '24 hours'
+  AND usage_logs.created_at >= $3 AND usage_logs.created_at < $4
 UNION ALL
-SELECT 'group:' || usage_logs.group_id::text, 'group', usage_logs.group_id, usage_logs.group_id,
+SELECT auth.target_key, 'group', COALESCE(usage_logs.group_id, -1), usage_logs.group_id,
        usage_logs.account_id,
        COALESCE(NULLIF(BTRIM(a.name), ''), CASE
            WHEN usage_logs.account_id IS NULL THEN '未知账户'
@@ -71,10 +79,10 @@ FROM usage_logs
 LEFT JOIN accounts a ON a.id = usage_logs.account_id
 JOIN authorized_target auth ON TRUE
 WHERE auth.kind = 'group'
-  AND auth.entity_id = usage_logs.group_id
-  AND usage_logs.group_id IS NOT NULL
+  AND (auth.entity_id = usage_logs.group_id
+       OR (auth.entity_id IS NULL AND usage_logs.group_id IS NULL))
   AND usage_logs.actual_cost > 0
-  AND usage_logs.created_at >= NOW() - INTERVAL '24 hours'
+  AND usage_logs.created_at >= $3 AND usage_logs.created_at < $4
 UNION ALL
 SELECT errors.target_key, 'account', errors.account_id, NULL::bigint,
        errors.account_id,
@@ -94,13 +102,23 @@ WHERE NOT EXISTS (
       AND consumed.source = 'request_error'
       AND consumed.checked_at = errors.created_at
 )
-)
+), account_usage AS (
+    SELECT account_id, account_name, COUNT(*)::bigint AS requests
+    FROM combined
+    WHERE kind = 'group' AND source = 'history'
+    GROUP BY account_id, account_name
+), recent AS (
 SELECT target_key, kind, entity_id, group_id, account_id, account_name, status, health_reason, latency_ms, first_byte_ms,
        status_code, error_class, message, checked_at, source
 FROM combined
 ORDER BY checked_at DESC,
          CASE WHEN source = 'history' THEN 0 ELSE 1 END
-LIMIT $2`
+LIMIT $2
+)
+SELECT COALESCE((SELECT jsonb_agg(recent ORDER BY checked_at DESC,
+                    CASE WHEN source = 'history' THEN 0 ELSE 1 END) FROM recent), '[]'::jsonb),
+       COALESCE((SELECT jsonb_agg(account_usage ORDER BY requests DESC, account_id) FROM account_usage), '[]'::jsonb),
+       COALESCE((SELECT SUM(requests) FROM account_usage), 0)::bigint`
 
 func (s *Store) InsertResults(ctx context.Context, results []model.ProbeResult) error {
 	if len(results) == 0 {
@@ -226,14 +244,23 @@ func (s *Store) Prune(ctx context.Context, before time.Time) error {
 	return tx.Commit()
 }
 
-func (s *Store) History(ctx context.Context, key string, limit int) ([]model.ProbeResult, error) {
+func (s *Store) History(ctx context.Context, key string, limit int, start, end time.Time) (model.History, error) {
 	limit = normalizeHistoryLimit(limit)
-	rows, err := s.db.QueryContext(ctx, historyQuery, key, limit)
-	if err != nil {
-		return nil, err
+	result := model.History{Target: key, StartAt: start, EndAt: end}
+	var items, accounts []byte
+	if err := s.db.QueryRowContext(ctx, historyQuery, key, limit, start, end).Scan(&items, &accounts, &result.Requests); err != nil {
+		return model.History{}, fmt.Errorf("load history: %w", err)
 	}
-	defer rows.Close()
-	return scanProbeResults(rows)
+	if err := json.Unmarshal(items, &result.Items); err != nil {
+		return model.History{}, fmt.Errorf("decode history items: %w", err)
+	}
+	if err := json.Unmarshal(accounts, &result.Accounts); err != nil {
+		return model.History{}, fmt.Errorf("decode history account usage: %w", err)
+	}
+	for index := range result.Items {
+		result.Items[index].Message = sanitizeUpstreamMessage(result.Items[index].Message)
+	}
+	return result, nil
 }
 
 func normalizeHistoryLimit(limit int) int {
@@ -241,53 +268,4 @@ func normalizeHistoryLimit(limit int) int {
 		limit = 240
 	}
 	return limit
-}
-
-func scanProbeResults(rows *sql.Rows) ([]model.ProbeResult, error) {
-	results := make([]model.ProbeResult, 0)
-	for rows.Next() {
-		result, err := scanProbeResult(rows)
-		if err != nil {
-			return nil, err
-		}
-		results = append(results, result)
-	}
-	return results, rows.Err()
-}
-
-func scanProbeResult(rows *sql.Rows) (model.ProbeResult, error) {
-	var result model.ProbeResult
-	var groupID, accountID, latency, firstByte, statusCode sql.NullInt64
-	var healthReason sql.NullString
-	err := rows.Scan(
-		&result.TargetKey, &result.Kind, &result.EntityID, &groupID, &accountID, &result.AccountName, &result.Status, &healthReason,
-		&latency, &firstByte, &statusCode, &result.ErrorClass, &result.Message,
-		&result.CheckedAt, &result.Source,
-	)
-	if err != nil {
-		return model.ProbeResult{}, err
-	}
-	result.HealthReason = healthReason.String
-	result.Message = sanitizeUpstreamMessage(result.Message)
-	if groupID.Valid {
-		value := groupID.Int64
-		result.GroupID = &value
-	}
-	if accountID.Valid {
-		value := accountID.Int64
-		result.AccountID = &value
-	}
-	if latency.Valid {
-		value := int(latency.Int64)
-		result.LatencyMs = &value
-	}
-	if firstByte.Valid {
-		value := int(firstByte.Int64)
-		result.FirstByteMs = &value
-	}
-	if statusCode.Valid {
-		value := int(statusCode.Int64)
-		result.StatusCode = &value
-	}
-	return result, nil
 }

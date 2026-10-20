@@ -105,8 +105,8 @@ func (s *Service) nextProbeAt() *time.Time {
 	return &next
 }
 
-func (s *Service) History(ctx context.Context, key string, limit int) ([]model.ProbeResult, error) {
-	return s.store.History(ctx, key, limit)
+func (s *Service) History(ctx context.Context, key string, limit int, start, end time.Time) (model.History, error) {
+	return s.store.History(ctx, key, limit, start, end)
 }
 
 func (s *Service) UsageRanking(ctx context.Context, period string, limit int) (model.UsageRanking, error) {

@@ -207,6 +207,13 @@
         <button class="icon-button" id="closeDialog" title="关闭历史记录" aria-label="关闭历史记录">×</button>
       </div>
       <div class="history-summary" id="historySummary"></div>
+      <section class="history-account-distribution" id="historyAccountDistribution" aria-labelledby="historyAccountsTitle" hidden>
+        <div class="panel-heading">
+          <div><p class="eyebrow">ACCOUNT REQUEST DISTRIBUTION</p><h3 id="historyAccountsTitle">账户请求分布</h3></div>
+          <span class="panel-meta">按该分组完整时间段汇总</span>
+        </div>
+        <div class="donut-layout" id="historyAccountDonutLayout"></div>
+      </section>
       <div class="history-table-wrap">
         <table>
           <caption class="sr-only">健康历史记录</caption>

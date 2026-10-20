@@ -5,19 +5,44 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DaisWW/Sub2ApiExt/monitoring/internal/monitor"
 )
 
 func TestValidTargetKeyRejectsMalformedValues(t *testing.T) {
-	for _, key := range []string{"account:1", "group:23", "group:-1"} {
+	for _, key := range []string{"account:1", "group:23", "group:-1", "group:unassigned"} {
 		if !validTargetKey(key) {
 			t.Errorf("validTargetKey(%q) = false", key)
 		}
 	}
-	for _, key := range []string{"", "account:", "account:-1", "account:0001", "group:01", "account:group:1", "group:1x", "user:1"} {
+	for _, key := range []string{"", "account:", "account:-1", "account:0001", "group:01", "account:group:1", "group:1x", "user:1", "group:9223372036854775808"} {
 		if validTargetKey(key) {
 			t.Errorf("validTargetKey(%q) = true", key)
+		}
+	}
+}
+
+func TestHistoryWindowMatchesUsageBounds(t *testing.T) {
+	start, end, err := historyWindow(httptest.NewRequest(http.MethodGet, "/", nil))
+	if err != nil || end.Sub(start) != 24*time.Hour || time.Since(end) > time.Second {
+		t.Fatalf("default history window = %v - %v, %v", start, end, err)
+	}
+	query := "/?start_at=2026-10-18T00:00:00%2B08:00&end_at=2026-10-19T00:00:00%2B08:00"
+	start, end, err = historyWindow(httptest.NewRequest(http.MethodGet, query, nil))
+	if err != nil || start.Format(time.RFC3339) != "2026-10-17T16:00:00Z" || end.Sub(start) != 24*time.Hour {
+		t.Fatalf("explicit history window = %v - %v, %v", start, end, err)
+	}
+	for _, query := range []string{
+		"start_at=bad&end_at=bad", "start_at=2026-10-18T00:00:00Z", "end_at=2026-10-19T00:00:00Z",
+		"start_at=2026-10-19T00:00:00Z&end_at=2026-10-18T00:00:00Z",
+		"start_at=2026-10-19T00:00:00Z&end_at=2026-10-19T00:00:00Z",
+		"start_at=2026-09-01T00:00:00Z&end_at=2026-10-19T00:00:00Z",
+	} {
+		response := httptest.NewRecorder()
+		New(nil).Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/monitor/history?target=group:1&"+query, nil))
+		if response.Code != http.StatusBadRequest {
+			t.Errorf("invalid history window %q returned %d", query, response.Code)
 		}
 	}
 }
