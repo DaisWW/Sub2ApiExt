@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"strings"
 )
@@ -49,74 +48,49 @@ func (s *Syncer) applyNewAPITemplate(ctx context.Context, channel *Channel, stat
 	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden ||
 		(status >= 200 && status < 300 && !pricing.Success && strings.TrimSpace(pricing.Message) != "") {
-		return s.applyNewAPILogRatio(ctx, channel, state)
+		return s.applyNewAPIBillingLog(ctx, channel, state, nil)
 	}
 	if status < 200 || status >= 300 {
 		return false, fmt.Errorf("上游返回 HTTP %d", status)
 	}
-	if !pricing.Success || len(pricing.GroupRatio) == 0 {
+	if !pricing.Success {
 		return false, nil
 	}
-
-	priceKey, err := s.resolveNewAPIPriceKey(ctx, channel, state, pricing.GroupRatio)
-	if err != nil {
-		return true, err
-	}
-	upstreamRate := pricing.GroupRatio[priceKey]
-	if upstreamRate <= 0 || math.IsNaN(upstreamRate) || math.IsInf(upstreamRate, 0) {
-		state.resetCandidate()
-		return true, fmt.Errorf("NewAPI group_ratio[%q] 无效", priceKey)
-	}
-	s.observeRate(channelLabel(channel), state, round4(upstreamRate))
-	return true, nil
+	return s.applyNewAPIBillingLog(ctx, channel, state, pricing.GroupRatio)
 }
 
-func (s *Syncer) applyNewAPILogRatio(ctx context.Context, channel *Channel, state *RuleState) (bool, error) {
-	billingLog, err := s.fetchNewAPIBillingLog(ctx, channel)
-	if err != nil {
-		state.resetCandidate()
-		return true, err
+func (s *Syncer) applyNewAPIBillingLog(ctx context.Context, channel *Channel, state *RuleState, ratios map[string]float64) (bool, error) {
+	if _, exists := ratios[state.PriceKey]; ratios != nil && state.PriceKey != "" && !exists {
+		state.resetPriceKey()
 	}
-	upstreamRate, err := newAPILogGroupRatio(billingLog)
+	billingLog, err := s.fetchNewAPIBillingLog(ctx, channel)
 	if err != nil {
 		state.resetCandidate()
 		return true, err
 	}
 	priceKey := strings.TrimSpace(billingLog.Group)
+	upstreamRate, listed := ratios[priceKey]
+	if listed {
+		upstreamRate = round4(upstreamRate)
+		if !validPositiveRate(upstreamRate) {
+			state.resetCandidate()
+			return true, fmt.Errorf("NewAPI group_ratio[%q] 无效", priceKey)
+		}
+	} else {
+		// 市场或私有价格组可能不在公开价格表中，使用本轮已计费请求的倍率。
+		upstreamRate, err = newAPILogGroupRatio(billingLog)
+		if err != nil {
+			state.resetPriceKey()
+			return true, err
+		}
+		s.logger.Printf("[%s] 已读取最新计费日志: NewAPI 价格组 %s，实际计费倍率 %.4f", channelLabel(channel), priceKey, upstreamRate)
+	}
 	if state.PriceKey != priceKey {
-		state.resetCandidate()
+		s.logger.Printf("[%s] 已通过真实请求日志确认 NewAPI 价格组: %s", channelLabel(channel), priceKey)
 	}
 	state.PriceKey = priceKey
-	s.logger.Printf(
-		"[%s] 已读取最新计费日志: NewAPI 价格组 %s，实际计费倍率 %.4f",
-		channelLabel(channel),
-		priceKey,
-		upstreamRate,
-	)
 	s.observeRate(channelLabel(channel), state, upstreamRate)
 	return true, nil
-}
-
-func (s *Syncer) resolveNewAPIPriceKey(ctx context.Context, channel *Channel, state *RuleState, ratios map[string]float64) (string, error) {
-	if _, exists := ratios[state.PriceKey]; state.PriceKey != "" && !exists {
-		state.resetPriceKey()
-	}
-	billingLog, err := s.fetchNewAPIBillingLog(ctx, channel)
-	if err != nil {
-		state.resetCandidate()
-		return "", err
-	}
-	refreshedKey := strings.TrimSpace(billingLog.Group)
-	if _, exists := ratios[refreshedKey]; !exists {
-		state.resetPriceKey()
-		return "", fmt.Errorf("真实请求使用的 NewAPI 价格组 %q 不在当前价格表中", refreshedKey)
-	}
-	if state.PriceKey != refreshedKey {
-		state.resetCandidate()
-		s.logger.Printf("[%s] 已通过真实请求日志确认 NewAPI 价格组: %s", channelLabel(channel), refreshedKey)
-	}
-	state.PriceKey = refreshedKey
-	return refreshedKey, nil
 }
 
 func (s *Syncer) fetchNewAPIBillingLog(ctx context.Context, channel *Channel) (newAPITokenLog, error) {
@@ -138,11 +112,7 @@ func (s *Syncer) fetchNewAPIBillingLog(ctx context.Context, channel *Channel) (n
 	if !logs.Success {
 		return newAPITokenLog{}, fmt.Errorf("NewAPI 实时计费日志响应无效")
 	}
-	billingLog, err := latestNewAPIBillingLog(logs.Data)
-	if err != nil {
-		return newAPITokenLog{}, err
-	}
-	return billingLog, nil
+	return latestNewAPIBillingLog(logs.Data)
 }
 
 func latestNewAPIBillingLog(logs []newAPITokenLog) (newAPITokenLog, error) {
@@ -177,7 +147,7 @@ func newAPILogGroupRatio(billingLog newAPITokenLog) (float64, error) {
 		return 0, fmt.Errorf("NewAPI 最新计费日志缺少 other.group_ratio，无法完成本轮实时检查")
 	}
 	upstreamRate := round4(*details.GroupRatio)
-	if upstreamRate <= 0 || math.IsNaN(upstreamRate) || math.IsInf(upstreamRate, 0) {
+	if !validPositiveRate(upstreamRate) {
 		return 0, fmt.Errorf("NewAPI 最新计费日志 other.group_ratio 无效，无法完成本轮实时检查")
 	}
 	return upstreamRate, nil

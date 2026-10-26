@@ -21,7 +21,7 @@
 
 账户 worker 的周期是 `900s`（15 分钟）。直接价格、独立用量接口和已启用的共享余额对账只要本轮得到有效的上游倍率，就立即按充值折扣计算并写回，不再等待第二次对账确认。Lucen 和 TokenHorse 的上游倍率在写回前各自乘一次映射中的 `0.9`（覆盖 `lucen.cc`、`xixiapi.io` 和 `ppsubapi.com`）；分组 worker 不会再次乘该充值折扣。
 
-账户模式会先按 `manual_account_base_urls` 保留手动账号倍率，再识别需要共享余额对账的 imageCreater 接口；其余上游仍优先读取上游 `/v1/sub2api/billing` 返回的 `resolved_rate_multiplier`，接口不可用时再读取 NewAPI 的价格表和最新计费日志，所有直接倍率都不可用时才读取 `/v1/usage`。只要上游返回的 `actual_cost / cost` 能算出有效正倍率，就作为账户候选倍率，不要求当前本地倍率为 `1.0`、最小成本或最小请求数；最终写回值仍会乘 `recharge_discounts` 中对应的充值折扣。`effective_rate_multiplier` 可能包含峰值时段系数，不用于固化账户倍率。Sub2API 本地 `usage_logs.actual_cost` 是按已保存的分组倍率计算的用户收费，不能用于反推上游账号倍率。
+账户模式会先按 `manual_account_base_urls` 保留手动账号倍率，再识别需要共享余额对账的 imageCreater 接口；其余上游仍优先读取上游 `/v1/sub2api/billing` 返回的 `resolved_rate_multiplier`，接口不可用或只返回市场 Key 作用域倍率时，再读取 NewAPI 的价格表和最新计费日志，所有直接倍率都不可用时才读取 `/v1/usage`。只要上游返回的 `actual_cost / cost` 能算出有效正倍率，就作为账户候选倍率，不要求当前本地倍率为 `1.0`、最小成本或最小请求数；最终写回值仍会乘 `recharge_discounts` 中对应的充值折扣。`effective_rate_multiplier` 可能包含峰值时段系数，不用于固化账户倍率。Sub2API 本地 `usage_logs.actual_cost` 是按已保存的分组倍率计算的用户收费，不能用于反推上游账号倍率。
 
 为避免两个机制同时写入，当前所有账户记录的 Sub2API 内置 `upstream_billing_rate_sync_enabled` 已显式设为 `false`；`rate-sync` 是唯一的账户倍率写入方。
 
@@ -103,8 +103,8 @@ q = SUM(COALESCE(account_stats_cost, total_cost) × 请求记录的 account_rate
 
 模板由 Go 代码实现，不再逐渠道配置；仅账户 worker 使用这些模板读取上游价格，分组 worker 不执行上游探测：
 
-1. `sub2api_billing`：读取 `/v1/sub2api/billing` 的 `resolved_rate_multiplier`，直接使用 Sub2API 自动探测并解析的静态倍率；不使用可能包含峰值系数的 `effective_rate_multiplier`。
-2. `newapi_pricing`：每个同步周期都重新读取该 Key 的 `/api/log/token`，从最新一条已计费的真实请求日志确定实际价格组，不缓存价格组或倍率。若 `/api/pricing` 可用，则读取该价格组当前的 `group_ratio`；若价格接口仅允许网页登录，则直接读取最新计费日志中的 `other.group_ratio`。
+1. `sub2api_billing`：读取 `/v1/sub2api/billing` 的 `resolved_rate_multiplier`，直接使用 Sub2API 自动探测并解析的静态倍率；不使用可能包含峰值系数的 `effective_rate_multiplier`。若响应同时标明 `billing_scope=token` 和 `group=market:...`，该倍率未包含市场卖家定价，继续读取 NewAPI 计费证据；识别依据是响应字段，不依赖域名、账户名或倍率是否为 `1.0`。
+2. `newapi_pricing`：每个同步周期都重新读取该 Key 的 `/api/log/token`，从最新一条已计费的真实请求日志确定实际价格组，不缓存价格组或倍率。若 `/api/pricing` 包含该价格组，则读取其当前的 `group_ratio`；若成功返回的公开价格表为空或未列入该市场、私有价格组，或价格接口仅允许网页登录，则直接读取本轮最新计费日志中的有效正倍率 `other.group_ratio`。
 3. `sub2api_usage`：读取 `/v1/usage?days=1`。上游直接倍率不可用时，任一有效的 `actual_cost / cost` 都可作为候选；有新增用量时优先使用新增部分，无新增时使用累计值，不设置最小成本或最小请求数门槛。
 4. `imagecreater_balance`：使用渠道 Key 读取 Base URL 下的 `/user/balance`，将 `todayCost` 与本地账号新增请求的 `COALESCE(account_stats_cost, total_cost)` 对账。余额变化与成本增量允许最多 `0.001 USD`、且不超过窗口成本 `1%` 的金额偏差（另容忍 `1e-9 USD` 浮点误差）；超限时日志列出实际差额。同一上游的所有 Key 仍必须返回相同汇总，请求数必须完全一致，且窗口内只能有一个账号产生正标准成本；一次有效对账得到倍率就立即写回，写回失败时保留目标和水位等待重试。充值、调账、跨日、外部请求或多账号混流导致证据不符时会重置基线并跳过，不依赖网页登录态。
 
@@ -114,7 +114,7 @@ q = SUM(COALESCE(account_stats_cost, total_cost) × 请求记录的 account_rate
 
 千纸[公开计费实现](https://github.com/yxy3635/imageCreater-gptImage2/blob/aab6f26f59f5600c06f9bc2aaaa4192e5770a171/backend/src/main/java/com/qzcy/backend/service/impl/RelayPolicyServiceImpl.java#L336)按 `max(模型基础费用 × 分组倍率, 模型基础费用 × 渠道成本倍率)` 扣费，按次计费和长上下文另有规则，网页价格组倍率不能直接写回。本服务尚未接入千纸独立取价接口；实际部署的 Key 归属、模型基价和扣费口径验证前，继续手动维护，不启用共享余额对账。
 
-无法匹配模板时不会猜测，也不会修改倍率。NewAPI 渠道至少需要产生一条已计费的真实请求日志；日志会直接给出本次计费使用的价格组，避免把覆盖模型较多的高价组误判成当前组。每轮若无法读取或解析实时计费日志、日志倍率缺失，或日志中的价格组不在当前价格表中，本地倍率保持不动，并明确记录为同步失败；不会使用旧状态冒充本轮检查结果。分组 worker 不执行上游价格探测；以后遇到新的稳定价格 API，只需在账户模式代码中新增一个模板适配器，无需扩展每渠道配置。
+无法匹配模板时不会猜测，也不会修改倍率。NewAPI 渠道至少需要产生一条已计费的真实请求日志；日志会直接给出本次计费使用的价格组，避免把覆盖模型较多的高价组误判成当前组。每轮若无法读取或解析实时计费日志，或需要日志倍率回退时缺少有效的 `other.group_ratio`，本地倍率保持不动，并明确记录为同步失败；不会使用旧状态或未包含卖家定价的市场 Key 倍率冒充本轮检查结果。分组 worker 不执行上游价格探测；以后遇到新的稳定价格 API，只需在账户模式代码中新增一个模板适配器，无需扩展每渠道配置。
 
 ## 一键部署
 

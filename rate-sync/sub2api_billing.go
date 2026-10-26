@@ -14,6 +14,8 @@ const templateSub2APIBilling = "sub2api_billing"
 // be persisted as the account's base multiplier.
 type sub2APIKeyBillingResponse struct {
 	Object                 string   `json:"object"`
+	BillingScope           string   `json:"billing_scope"`
+	Group                  string   `json:"group"`
 	ResolvedRateMultiplier *float64 `json:"resolved_rate_multiplier"`
 }
 
@@ -33,6 +35,13 @@ func (s *Syncer) applySub2APIBillingTemplate(ctx context.Context, channel *Chann
 	if object := strings.TrimSpace(payload.Object); object != "" && object != "sub2api.key_billing" {
 		state.resetCandidate()
 		return true, fmt.Errorf("Sub2API billing 返回对象 %q 无法识别", object)
+	}
+	// 市场 Key 的 token 作用域倍率不包含卖家定价，必须继续读取真实计费日志。
+	if strings.EqualFold(strings.TrimSpace(payload.BillingScope), "token") &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(payload.Group)), "market:") {
+		state.resetCandidate()
+		s.logger.Printf("[%s] 上游 billing 仅返回市场 Key 作用域倍率，继续读取真实计费日志", channelLabel(channel))
+		return false, nil
 	}
 	if payload.ResolvedRateMultiplier == nil {
 		state.resetCandidate()
