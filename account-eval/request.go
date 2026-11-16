@@ -245,7 +245,8 @@ func upstreamClient(ctx context.Context, target, proxyRaw string, allowPrivate b
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
 	t.DialContext = safeDialContext(allowPrivate)
-	t.ResponseHeaderTimeout = 45 * time.Second
+	// The per-question context bounds both header waits and response reads.
+	t.ResponseHeaderTimeout = 0
 	if proxyRaw != "" {
 		u, err := url.Parse(proxyRaw)
 		if err != nil || u.Hostname() == "" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {

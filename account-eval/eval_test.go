@@ -203,6 +203,46 @@ func TestEvaluatorRedactsOverlappingAndHeaderOverrideSecrets(t *testing.T) {
 	}
 }
 
+func TestEvaluatorDelayedHeadersRespectQuestionContext(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout int
+		cancel  bool
+		status  string
+		err     string
+	}{
+		{"delayed headers", 60, false, "completed", ""},
+		{"deadline before headers", 1, false, "failed", "单题超时（1 秒），可在高级参数中调高超时"},
+		{"cancel before headers", 60, true, "failed", "请求已取消"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tc.timeout)*time.Second)
+			defer cancel()
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				io.Copy(io.Discard, req.Body)
+				if tc.cancel {
+					cancel()
+				}
+				// Exceed the former 45-second response header timeout.
+				timer := time.NewTimer(46 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-req.Context().Done():
+					return
+				case <-timer.C:
+				}
+				json.NewEncoder(w).Encode(map[string]any{"status": "completed", "output": []any{map[string]any{"content": []any{map[string]string{"type": "output_text", "text": "ok"}}}}})
+			}))
+			defer up.Close()
+			a := CredentialAccount{Account: Account{Platform: "openai", Type: "apikey"}, Credentials: map[string]any{"base_url": up.URL, "api_key": "test-key"}}
+			r := (&Evaluator{allowPrivate: true}).evaluate(ctx, a, Settings{Models: map[string]string{"openai": "test"}, Timeout: tc.timeout}, Question{Prompt: "wait"})
+			if r.Status != tc.status || r.Error != tc.err || (tc.status == "completed" && r.Answer != "ok") {
+				t.Fatalf("delayed response ignored question context: %+v", r)
+			}
+		})
+	}
+}
+
 func TestEvaluatorTimeoutKeepsPartialAnswer(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
