@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,7 +53,13 @@ func TestWorkbenchBrowserFixture(t *testing.T) {
 	defer cancel()
 	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(_ context.Context, id int64) (CredentialAccount, error) {
 		return CredentialAccount{Account: Account{ID: id}}, nil
-	}, evaluate: func(ctx context.Context, a CredentialAccount, _ Settings, q Question) Result {
+	}, evaluate: func(ctx context.Context, a CredentialAccount, settings Settings, q Question) Result {
+		if settings.Fingerprint != nil {
+			if a.ID == 2 {
+				return Result{Status: "failed", Error: "模拟 HTTP 429"}
+			}
+			return Result{Status: "completed", Answer: strings.Repeat("31, 273, 72, 310, 16, 229, ", 56), Model: "fixture", OutTokens: 675}
+		}
 		select {
 		case <-time.After(8 * time.Second):
 		case <-ctx.Done():

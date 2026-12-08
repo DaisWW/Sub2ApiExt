@@ -214,6 +214,21 @@ func buildRequest(ctx context.Context, a CredentialAccount, s Settings, prompt s
 	if err != nil {
 		return nil, model, protocol, err
 	}
+	if f := s.Fingerprint; f != nil {
+		if f.NoStream && protocol != "gemini" {
+			payload["stream"] = false
+			delete(payload, "stream_options")
+			headers["Accept"] = "application/json"
+		}
+		if f.ServiceTier != "" {
+			if protocol == "anthropic" {
+				payload["speed"] = f.ServiceTier
+				headers["anthropic-beta"] = strings.TrimPrefix(headers["anthropic-beta"]+",fast-mode-2026-02-01", ",")
+			} else {
+				payload["service_tier"] = f.ServiceTier
+			}
+		}
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, model, protocol, err

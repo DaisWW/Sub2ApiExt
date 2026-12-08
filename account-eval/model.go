@@ -57,42 +57,45 @@ type CredentialAccount struct {
 }
 
 type Settings struct {
-	Models      map[string]string `json:"models"`
-	Protocols   map[string]string `json:"protocols"`
-	Reasoning   string            `json:"reasoning"`
-	Concurrency int               `json:"concurrency"`
-	Timeout     int               `json:"timeout_seconds"`
-	MaxTokens   int               `json:"max_tokens"`
+	Fingerprint *FingerprintOptions `json:"fingerprint,omitempty"`
+	Models      map[string]string   `json:"models"`
+	Protocols   map[string]string   `json:"protocols"`
+	Reasoning   string              `json:"reasoning"`
+	Concurrency int                 `json:"concurrency"`
+	Timeout     int                 `json:"timeout_seconds"`
+	MaxTokens   int                 `json:"max_tokens"`
 }
 
 type Run struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Suite     Suite     `json:"suite"`
-	Accounts  []Account `json:"accounts"`
-	Settings  Settings  `json:"settings"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"created_at"`
-	ParentID  string    `json:"parent_id,omitempty"`
-	Total     int       `json:"total"`
-	Done      int       `json:"done"`
+	Challenges [][]FingerprintChallenge `json:"fingerprint_challenges,omitempty"`
+	ID         string                   `json:"id"`
+	Name       string                   `json:"name"`
+	Suite      Suite                    `json:"suite"`
+	Accounts   []Account                `json:"accounts"`
+	Settings   Settings                 `json:"settings"`
+	Status     string                   `json:"status"`
+	CreatedAt  time.Time                `json:"created_at"`
+	ParentID   string                   `json:"parent_id,omitempty"`
+	Total      int                      `json:"total"`
+	Done       int                      `json:"done"`
 }
 
 type Result struct {
-	ID          int64  `json:"id"`
-	RunID       string `json:"run_id"`
-	AccountID   int64  `json:"account_id"`
-	Question    int    `json:"question"`
-	Status      string `json:"status"`
-	Model       string `json:"model"`
-	Answer      string `json:"answer,omitempty"`
-	HTML        string `json:"html,omitempty"`
-	Error       string `json:"error,omitempty"`
-	DurationMS  int64  `json:"duration_ms"`
-	FirstByteMS int64  `json:"first_byte_ms"`
-	InputTokens int64  `json:"input_tokens"`
-	OutTokens   int64  `json:"output_tokens"`
-	Mark        string `json:"mark"`
+	Fingerprint *FingerprintResult `json:"fingerprint,omitempty"`
+	ID          int64              `json:"id"`
+	RunID       string             `json:"run_id"`
+	AccountID   int64              `json:"account_id"`
+	Question    int                `json:"question"`
+	Status      string             `json:"status"`
+	Model       string             `json:"model"`
+	Answer      string             `json:"answer,omitempty"`
+	HTML        string             `json:"html,omitempty"`
+	Error       string             `json:"error,omitempty"`
+	DurationMS  int64              `json:"duration_ms"`
+	FirstByteMS int64              `json:"first_byte_ms"`
+	InputTokens int64              `json:"input_tokens"`
+	OutTokens   int64              `json:"output_tokens"`
+	Mark        string             `json:"mark"`
 }
 
 func newID() string {
@@ -121,12 +124,28 @@ func (s *Suite) validate() error {
 }
 
 func (s Settings) validate(accounts []Account) error {
+	if s.Fingerprint != nil {
+		if err := s.Fingerprint.validate(); err != nil {
+			return err
+		}
+	}
 	if s.Concurrency < 1 || s.Concurrency > 32 || s.Timeout < 5 || s.Timeout > 3600 || s.MaxTokens < 0 {
 		return fmt.Errorf("并发需为 1–32，超时需为 5–3600 秒，输出上限为 0 或正整数")
 	}
 	for _, a := range accounts {
 		if a.Unsupported != "" {
 			continue
+		}
+		if f := s.Fingerprint; f != nil {
+			if a.Platform == "openai" && (a.Type == "oauth" || a.Type == "setup_token" || a.Type == "setup-token") && (f.NoStream || s.MaxTokens > 0) {
+				return fmt.Errorf("Codex OAuth 账户 #%d 需要流式响应，输出 Token 上限需设为 0", a.ID)
+			}
+			if f.ServiceTier != "" && a.Platform == "gemini" {
+				return fmt.Errorf("Gemini 账户 #%d 不支持服务等级，请选择上游默认", a.ID)
+			}
+			if (a.Platform == "claude" || a.Platform == "anthropic") && f.ServiceTier != "" && f.ServiceTier != "fast" {
+				return fmt.Errorf("Claude 账户 #%d 仅支持默认或 fast 服务等级", a.ID)
+			}
 		}
 		if strings.TrimSpace(s.Models[a.Platform]) == "" {
 			return fmt.Errorf("请为 %s 配置模型", a.Platform)

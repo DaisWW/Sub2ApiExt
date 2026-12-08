@@ -52,7 +52,11 @@ func TestLiveAccountBatch(t *testing.T) {
 		t.Fatal("invalid live-test questions")
 	}
 	waves := (len(config.Accounts) + settings.Concurrency - 1) / settings.Concurrency
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(waves*len(suite.Questions)*settings.Timeout+60)*time.Second)
+	perAccount := len(suite.Questions)
+	if f := settings.Fingerprint; f != nil {
+		perAccount = f.Rounds * ((f.Count + f.Parallel - 1) / f.Parallel)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(waves*perAccount*settings.Timeout+180)*time.Second)
 	defer cancel()
 	for _, key := range []string{"PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE", "PGSSLMODE"} {
 		if value := config.Database[key]; value != "" {
@@ -138,10 +142,12 @@ func TestLiveAccountBatch(t *testing.T) {
 		}
 	}
 	call("GET", "catalog", nil, nil, 200)
-	call("POST", "suites", suite, &suite, 200)
+	if settings.Fingerprint == nil {
+		call("POST", "suites", suite, &suite, 200)
+	}
 	var run Run
 	call("POST", "runs", map[string]any{"suite_id": suite.ID, "account_ids": ids, "settings": settings}, &run, 201)
-	t.Logf("live batch: accounts=%d questions=%d reasoning=%s timeout_seconds=%d concurrency=%d", len(ids), len(suite.Questions), settings.Reasoning, settings.Timeout, settings.Concurrency)
+	t.Logf("live batch: accounts=%d cells=%d reasoning=%s timeout_seconds=%d concurrency=%d", len(ids), run.Total, settings.Reasoning, settings.Timeout, settings.Concurrency)
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	finished := -1
@@ -169,12 +175,26 @@ func TestLiveAccountBatch(t *testing.T) {
 	if detail.Run.Status != "completed" {
 		t.Errorf("live batch ended with status %s", detail.Run.Status)
 	}
-	if len(detail.Results) != len(ids)*len(suite.Questions) {
+	if len(detail.Results) != len(ids)*len(detail.Run.Suite.Questions) {
 		t.Fatal("batch result count mismatch")
 	}
 	for _, summary := range detail.Results {
 		var result Result
 		call("GET", fmt.Sprintf("results/%d", summary.ID), nil, &result, 200)
+		if f := settings.Fingerprint; f != nil {
+			report := result.Fingerprint
+			if result.Status != "completed" || report == nil || report.Analysis == nil || report.Analysis.UsedOutputs != f.Count || len(report.Analysis.Results) == 0 {
+				t.Errorf("account %d: fingerprint status=%s error=%s", result.AccountID, result.Status, result.Error)
+				if report != nil {
+					for i, sample := range report.Samples {
+						t.Logf("sample %d: %s, %d integers, %s", i+1, sample.Status, sample.Count, sample.Error)
+					}
+				}
+			} else {
+				t.Logf("account=%d model=%s fingerprint=%s decision=%s samples=%d bank=%s", result.AccountID, result.Model, report.Analysis.Prediction, report.Analysis.Decision, report.Analysis.UsedOutputs, report.Build)
+			}
+			continue
+		}
 		t.Logf("account=%d question=%d model=%s status=%s duration_ms=%d input_tokens=%d output_tokens=%d answer_chars=%d html=%t error=%s", result.AccountID, result.Question+1, result.Model, result.Status, result.DurationMS, result.InputTokens, result.OutTokens, len([]rune(result.Answer)), result.HTML != "", result.Error)
 		if result.Status != "completed" || strings.TrimSpace(result.Answer) == "" {
 			t.Errorf("account %d question %d did not complete", result.AccountID, result.Question+1)

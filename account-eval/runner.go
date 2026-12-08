@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 )
 
 type Engine struct {
-	store    *Store
-	load     func(context.Context, int64) (CredentialAccount, error)
-	evaluate func(context.Context, CredentialAccount, Settings, Question) Result
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	current  string
-	wake     chan struct{}
+	fingerprints fingerprintLibrary
+	store        *Store
+	load         func(context.Context, int64) (CredentialAccount, error)
+	evaluate     func(context.Context, CredentialAccount, Settings, Question) Result
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	current      string
+	wake         chan struct{}
 }
 
 func (e *Engine) notify() {
@@ -115,6 +118,16 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 	return nil
 }
 
+func (e *Engine) ask(ctx context.Context, accountID int64, s Settings, q Question) Result {
+	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
+	defer cancel()
+	a, err := e.load(requestCtx, accountID)
+	if err != nil {
+		return Result{Status: "failed", Error: "无法读取账户凭据"}
+	}
+	return e.evaluate(requestCtx, a, s, q)
+}
+
 func (e *Engine) runBatch(ctx context.Context, id string) error {
 	initCtx, initCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	r, err := e.store.run(initCtx, id)
@@ -128,6 +141,11 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		return err
 	}
 	byAccount := map[int64][]Result{}
+	var detector *lmfpd.Detector
+	var prepareErr error
+	if r.Settings.Fingerprint != nil {
+		detector, prepareErr = e.fingerprints.prepare(ctx)
+	}
 	for _, c := range cells {
 		if c.Status == "queued" {
 			byAccount[c.AccountID] = append(byAccount[c.AccountID], c)
@@ -175,13 +193,19 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					if n != 1 {
 						continue
 					}
-					requestCtx, requestCancel := context.WithTimeout(workerCtx, time.Duration(r.Settings.Timeout)*time.Second)
-					a, loadErr := e.load(requestCtx, cell.AccountID)
-					out := Result{Status: "failed", Error: "无法读取账户凭据"}
-					if loadErr == nil {
-						out = e.evaluate(requestCtx, a, r.Settings, r.Suite.Questions[cell.Question])
+					var out Result
+					switch {
+					case prepareErr != nil:
+						out = Result{Status: "failed", Error: prepareErr.Error()}
+					case detector != nil:
+						out, err = e.fingerprintRound(workerCtx, detector, cell, r.Settings, r.Challenges[cell.Question])
+						if err != nil {
+							failed(err)
+							return
+						}
+					default:
+						out = e.ask(workerCtx, cell.AccountID, r.Settings, r.Suite.Questions[cell.Question])
 					}
-					requestCancel()
 					out.ID = cell.ID
 					out.RunID = id
 					out.AccountID = cell.AccountID

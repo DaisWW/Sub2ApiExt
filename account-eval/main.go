@@ -71,7 +71,8 @@ func run(install bool, publicURL string) error {
 	}
 	defer store.db.Close()
 	evaluator := &Evaluator{allowPrivate: env("EVAL_ALLOW_PRIVATE_HOSTS", "false") == "true"}
-	engine := &Engine{store: store, load: source.credential, evaluate: evaluator.evaluate, wake: make(chan struct{}, 1)}
+	engine := &Engine{store: store, load: source.credential, evaluate: evaluator.evaluate, wake: make(chan struct{}, 1),
+		fingerprints: fingerprintLibrary{cache: filepath.Join(filepath.Dir(path), "lmfpd", "data.bin")}}
 	server := &Server{store: store, source: source, engine: engine, gateway: gateway}
 	httpServer := &http.Server{Addr: env("EVAL_LISTEN", ":8091"), Handler: server.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	engineDone := make(chan error, 1)

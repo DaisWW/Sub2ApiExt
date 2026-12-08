@@ -86,7 +86,7 @@ func (s *Store) createRun(ctx context.Context, r Run, cells []Result) error {
 }
 
 func (s *Store) runs(ctx context.Context) ([]Run, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT r.data,r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id GROUP BY r.id ORDER BY r.seq DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id GROUP BY r.id ORDER BY r.seq DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +151,7 @@ func (s *Store) deleteRuns(ctx context.Context, ids []string) error {
 }
 
 func (s *Store) results(ctx context.Context, id string, full bool) ([]Result, error) {
-	projection := "json_remove(data,'$.answer','$.html')"
+	projection := "json_remove(data,'$.answer','$.html','$.fingerprint.samples','$.fingerprint.analysis')"
 	if full {
 		projection = "data"
 	}

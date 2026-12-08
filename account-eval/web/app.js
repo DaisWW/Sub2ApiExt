@@ -12,6 +12,7 @@ const accountFilterIDs = ['platform-filter', 'type-filter', 'status-filter', 'pr
 let savedSettings = {}; try { savedSettings = JSON.parse(localStorage.getItem('account_eval_settings') || '{}'); } catch {}
 const manualModels = new Map();
 let manualReasoning = '';
+let fingerprintReasoning = '';
 let pendingDeleteRuns = [];
 let noticeTimer;
 function notice(message, error = false) { $('#notice').textContent = message; $('#notice').className = error ? 'error' : ''; $('#notice').hidden = false; clearTimeout(noticeTimer); noticeTimer = setTimeout(() => { $('#notice').hidden = true; }, error ? 15000 : 5000); }
@@ -121,24 +122,70 @@ function renderModels() {
   renderReasoning();
 }
 function renderReasoning() {
-  const select = $('#reasoning'), current = manualReasoning || 'max', accounts = selectedAccounts().filter((a) => ['openai', 'openai_compatible'].includes(a.platform));
+  const select = $('#reasoning'), fp = $('#fp-mode').checked, current = fp ? fingerprintReasoning : manualReasoning || 'max', accounts = selectedAccounts().filter((a) => ['openai', 'openai_compatible'].includes(a.platform));
   $('#reasoning-label').hidden = state.selected.size > 0 && !accounts.length; $('#reasoning-hint').hidden = $('#reasoning-label').hidden;
   let levels = Object.keys(reasoningLabels), known = 0;
   for (const a of accounts) { const info = a.model_metadata?.[savedSettings.models[a.platform]]; if (!info) continue; const supported = info.reasoning === false ? [] : info.supported_reasoning_levels?.length ? info.supported_reasoning_levels : null; if (!supported) continue; levels = known ? levels.filter((level) => supported.includes(level)) : supported; known++; }
   select.replaceChildren(); for (const level of levels) select.append(el('option', { value: level }, `${level}${reasoningLabels[level] ? `（${reasoningLabels[level]}）` : ''}`));
   if (!levels.length) select.append(el('option', { value: '' }, '无可用推理等级')); select.disabled = !levels.length;
   const highest = Object.keys(reasoningLabels).reverse().find((level) => levels.includes(level)) || levels.at(-1) || '';
+  if (fp) {
+    if (levels.length) select.prepend(el('option', {value: ''}, '上游默认'));
+    select.value = levels.includes(current) ? current : '';
+    $('#reasoning-hint').textContent = select.value === 'max' ? 'max 推理可能超过 10 分钟，请按需调整单题超时。' : '';
+    return;
+  }
   select.value = levels.includes(current) ? current : highest;
   $('#reasoning-hint').textContent = !levels.length ? '所选模型没有共同可用的推理等级，本次不发送推理参数。' : known ? `已按 ${known} 个账户的模型能力筛选推理等级，默认选择最高可用等级。` : '默认 max（最高）；主站未提供模型能力时，以账户实际支持的等级为准。';
   if (select.value === 'max') $('#reasoning-hint').textContent += ' max 推理可能超过 10 分钟，建议在高级参数中将单题超时设为至少 1200 秒。';
 }
-function estimate() { const count = state.selected.size * (testSuite()?.questions.length || 0); $('#run-estimate').textContent = `${state.selected.size} 个账户 × ${testSuite()?.questions.length || 0} 道题 = ${count} 次请求`; $('#start-run').disabled = state.busy || !state.selected.size || !testSuite(); }
+function fingerprintOptions() {
+  return { count: Number($('#fp-count').value), rounds: Number($('#fp-rounds').value), parallel: Number($('#fp-parallel').value), strict: $('#fp-strict').checked, no_stream: $('#fp-stream').value === 'json', service_tier: $('#fp-tier').value };
+}
+function syncFingerprintOptions() {
+  const count = Number($('#fp-count').value);
+  for (const option of $('#fp-parallel').options) option.disabled = Number(option.value) > count;
+  if (Number($('#fp-parallel').value) > count) $('#fp-parallel').value = count;
+  $('#fp-strict').disabled = count !== 3;
+  if (count !== 3) $('#fp-strict').checked = false;
+  const accounts = selectedAccounts();
+  const codex = accounts.some((a) => a.platform === 'openai' && ['oauth', 'setup-token'].includes(accountType(a.type)));
+  $('#fp-stream').options[1].disabled = codex;
+  if (codex) $('#fp-stream').value = '';
+  const gemini = accounts.some((a) => a.platform === 'gemini');
+  const claude = accounts.some((a) => ['anthropic', 'claude'].includes(a.platform));
+  for (const option of $('#fp-tier').options) option.disabled = !!option.value && (gemini || (claude && option.value !== 'fast'));
+  if ($('#fp-tier').selectedOptions[0]?.disabled) $('#fp-tier').value = '';
+}
+async function refreshFingerprintEnvironment() {
+  const env = await api('fingerprint/environment');
+  const states = { missing: '首次启动检测时自动下载参考库', cached: '已缓存，检测时校验', preparing: '正在准备参考库', ready: '已就绪', failed: '上次准备失败，下次检测会重试' };
+  $('#fp-environment').textContent = `Dubias 参考库 · ${states[env.state] || env.state}${env.build ? ' · ' + env.build : ''}`;
+}
+function estimate() {
+  const fp = $('#fp-mode').checked, accounts = state.selected.size;
+  $('#suite-settings').hidden = fp;
+  $('#fp-settings').hidden = !fp;
+  const button = $('#start-run');
+  button.textContent = fp ? '开始指纹识别' : '开始测试';
+  if (fp) {
+    syncFingerprintOptions();
+    const f = fingerprintOptions(), valid = Number.isInteger(f.rounds) && f.rounds >= 1 && f.rounds <= 20;
+    $('#run-estimate').textContent = valid ? `${accounts} 个账户 × ${f.rounds} 轮 × ${f.count} 个样本 = ${accounts * f.rounds * f.count} 次请求` : '轮数需为 1–20 的整数';
+    button.disabled = state.busy || !accounts || !valid;
+  } else {
+    const questions = testSuite()?.questions.length || 0;
+    $('#run-estimate').textContent = `${accounts} 个账户 × ${questions} 道题 = ${accounts * questions} 次请求`;
+    button.disabled = state.busy || !accounts || !questions;
+  }
+}
 function isActiveRun(run) { return ['queued', 'running', 'cancelling'].includes(run.status); }
 function refreshRuns() {
   if (state.deletingRuns) return Promise.resolve();
   if (state.refreshing) return state.refreshing;
   state.refreshing = (async () => {
     state.runs = await api('runs');
+    if (state.tab === 'compose' && $('#fp-mode').checked) await refreshFingerprintEnvironment();
     const active = state.runs.filter(isActiveRun); $('#running-count').textContent = active.length ? `(${active.length})` : '';
     for (const view of ['compose', 'history']) {
       if (!state.runs.some((r) => r.id === state.selectedRuns[view])) state.selectedRuns[view] = (view === 'history' ? (state.tab === 'history' ? state.runs[0] : null) : active[0])?.id || '';
@@ -190,7 +237,7 @@ function renderRunList(box, runs, view) {
   box.dataset.revision = revision; box.replaceChildren();
   if (view === 'compose' && runs.length) box.append(el('p', { class: 'hint' }, '其他正在执行或等待的批次'));
   for (const r of runs) {
-    const button = el('button', { class: `run-row${state.selectedRuns[view] === r.id ? ' selected' : ''}`, 'aria-pressed': String(state.selectedRuns[view] === r.id) }); const title = el('span', { class: 'run-title' }, r.name); title.append(el('small', {}, new Date(r.created_at).toLocaleString()), el('small', {}, `${r.accounts.length} 个账户 · ${r.suite.questions.length} 道题`)); button.append(title, el('span', { class: `badge ${r.status}` }, labels[r.status] || r.status), el('progress', { max: r.total || 1, value: r.done }), el('span', { class: 'muted' }, `${r.done}/${r.total}`)); button.onclick = guard(async () => { if (state.deletingRuns) return; await selectRun(r.id, view); await refreshRuns(); });
+    const button = el('button', { class: `run-row${state.selectedRuns[view] === r.id ? ' selected' : ''}`, 'aria-pressed': String(state.selectedRuns[view] === r.id) }); const title = el('span', { class: 'run-title' }, r.name); title.append(el('small', {}, new Date(r.created_at).toLocaleString()), el('small', {}, `${r.accounts.length} 个账户 · ${r.suite.questions.length} ${r.settings?.fingerprint ? '轮指纹' : '道题'}`)); button.append(title, el('span', { class: `badge ${r.status}` }, labels[r.status] || r.status), el('progress', { max: r.total || 1, value: r.done }), el('span', { class: 'muted' }, `${r.done}/${r.total}`)); button.onclick = guard(async () => { if (state.deletingRuns) return; await selectRun(r.id, view); await refreshRuns(); });
     if (view === 'history') { const item = el('div', { class: 'history-run' }), check = el('input', { type: 'checkbox', 'data-run-id': r.id, 'aria-label': `选择批次 ${r.name} · ${new Date(r.created_at).toLocaleString()}` }); check.checked = state.markedRuns.has(r.id); check.disabled = isActiveRun(r) || state.deletingRuns; check.onchange = () => { check.checked ? state.markedRuns.add(r.id) : state.markedRuns.delete(r.id); updateRunSelection(); }; item.append(check, button); box.append(item); } else box.append(button);
   }
   if (view === 'history' && !runs.length) box.append(el('div', { class: 'empty' }, '还没有历史记录。开始测试后会自动保存。'));
@@ -204,7 +251,13 @@ async function selectRun(id, view = state.tab) {
   if (state.tab !== view || state.selectedRuns[view] !== id) return;
   state.cache.clear(); state.resultLimit = 24; state.detail = detail; state.detailView = view;
   $(`#${view === 'compose' ? 'live' : 'history'}-detail`).append($('#run-detail'));
-  $('#question-filter').replaceChildren(); detail.run.suite.questions.forEach((q, i) => $('#question-filter').append(el('option', { value: i }, `${i + 1}. ${q.name}`))); $('#result-filter').value = '';
+  $('#compare-label').textContent = detail.run.settings.fingerprint ? '按轮次对比' : '按题目对比';
+  const available = new Set(detail.results.map((r) => r.question));
+  $('#question-filter').replaceChildren();
+  detail.run.suite.questions.forEach((q, i) => {
+    if (available.has(i)) $('#question-filter').append(el('option', { value: i }, detail.run.settings.fingerprint ? q.name : `${i+1}. ${q.name}`));
+  });
+  $('#result-filter').value = '';
   $('#live-empty').hidden = !!state.selectedRuns.compose; $('#history-empty').hidden = !!state.selectedRuns.history;
   await renderDetail();
 }
@@ -220,8 +273,8 @@ async function renderDetail() {
   if (state.detailView !== state.tab || state.selectedRuns[state.tab] !== state.detail.run.id) return;
   const { run } = state.detail; $('#run-detail').hidden = false; $('#detail-title').textContent = run.name;
   $('#detail-status').textContent = labels[run.status] || run.status; $('#detail-status').className = `badge ${run.status}`;
-  $('#detail-meta').textContent = `${new Date(run.created_at).toLocaleString()} · ${run.accounts.length} 个账户 · ${run.suite.questions.length} 道题 · 并发 ${run.settings.concurrency} · 单题 ${run.settings.timeout_seconds}s${run.parent_id ? ' · 失败项重试批次' : ''}`;
-  $('#run-snapshot').textContent = JSON.stringify({ questions: run.suite.questions, settings: run.settings, accounts: run.accounts }, null, 2);
+  $('#detail-meta').textContent = `${new Date(run.created_at).toLocaleString()} · ${run.accounts.length} 个账户 · ${run.suite.questions.length} ${run.settings.fingerprint ? '轮指纹' : '道题'} · 并发 ${run.settings.concurrency} · 单题 ${run.settings.timeout_seconds}s${run.parent_id ? ' · 失败项重试批次' : ''}`;
+  $('#run-snapshot').textContent = JSON.stringify({ questions: run.fingerprint_challenges || run.suite.questions, settings: run.settings, accounts: run.accounts }, null, 2);
   const active = isActiveRun(run); $('#cancel-run').hidden = !active; $('#cancel-run').disabled = run.status === 'cancelling'; $('#delete-run').hidden = state.tab !== 'history' || active; updateRetryAction();
   $('#detail-progress').max = run.total || 1; $('#detail-progress').value = run.done; $('#detail-progress-text').textContent = `${run.done} / ${run.total} 完成`;
   const counts = { queued: 0, running: 0, completed: 0, failed: 0 }; for (const r of state.detail.results) counts[r.status in counts ? r.status : 'failed']++;
@@ -230,6 +283,43 @@ async function renderDetail() {
 }
 const previewPolicy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; form-action \'none\'; base-uri \'none\'">';
 function download(name, content, type = 'text/plain;charset=utf-8') { const url = URL.createObjectURL(new Blob([content], { type })); const a = el('a', { href: url, download: name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
+function renderFingerprint(box, result, challenges) {
+  const report = result.fingerprint, a = report?.analysis;
+  box.className = 'fingerprint-result';
+  if (['queued', 'running'].includes(result.status)) {
+    box.append(el('p', {class: 'muted'}, result.status === 'queued' ? '等待采样' : `已返回 ${report?.collected || 0} / ${challenges.length} 个样本`));
+    return;
+  }
+  if (a) {
+    const title = a.prediction_name && a.results.length ? '第一候选 · ' + a.prediction_name : a.decision === 'not_model' ? '数列特征不像语言模型回答' : '有效样本不足，无法排名';
+    box.append(el('strong', {class: 'fp-prediction'}, title));
+    const confidence = a.probability == null ? '无置信度' : `库内置信度 ${(a.probability * 100).toFixed(2)}%`;
+    box.append(el('p', {class: 'hint'}, `${a.used_outputs} / ${challenges.length} 个有效样本 · ${confidence}`));
+    if (a.results.length) {
+      if (result.model) {
+        const rank = a.results.findIndex((candidate) => candidate.model === result.model);
+        box.append(el('p', {class: 'fp-model-check'}, rank < 0 ? `参考库未收录请求型号 ${result.model} 这个名称。` : `请求型号 ${result.model} 排第 ${rank + 1} / ${a.results.length}。`));
+      }
+      const ranks = el('ol', {class: 'fp-ranks', 'aria-label': '前五个候选模型'});
+      for (const candidate of a.results.slice(0, 5)) {
+        const row = el('li'), name = el('span', {}, candidate.display_name || candidate.model);
+        const score = candidate.probability == null ? `排名分 ${candidate.score.toFixed(2)}` : `${(candidate.probability * 100).toFixed(2)}%`;
+        row.append(name, el('small', {}, score)); ranks.append(row);
+      }
+      box.append(ranks, el('p', {class: 'hint'}, '排名仅在已收录模型间比较。'));
+    }
+  }
+  if (report?.build) box.append(el('p', {class: 'hint'}, '参考库版本 · ' + report.build));
+  for (const [i, sample] of (report?.samples || []).entries()) {
+    const ch = challenges[i], detail = el('details');
+    const status = sample.status === 'queued' ? '未采集' : labels[sample.status] || sample.status;
+    detail.append(el('summary', {}, `样本 ${i+1} · ${status} · ${sample.count} / ${ch.expected_count} 个整数`));
+    detail.append(el('p', {class: 'hint'}, '挑战原文'), el('pre', {}, ch.prompt));
+    if (sample.error) detail.append(el('p', {class: 'error-text'}, sample.error));
+    if (sample.text) detail.append(el('p', {class: 'hint'}, '账户回答'), el('pre', {}, sample.text));
+    box.append(detail);
+  }
+}
 async function renderResults() {
   if (!state.detail) return;
   const detail = state.detail, runID = detail.run.id, q = Number($('#question-filter').value), filter = $('#result-filter').value;
@@ -237,7 +327,7 @@ async function renderResults() {
   const visible = all.slice(0, state.resultLimit);
   await Promise.all(visible.map(async (r) => { const cached = state.cache.get(r.id); if (!['queued', 'running'].includes(r.status) && (!cached || cached.status !== r.status)) state.cache.set(r.id, await api(`results/${r.id}`)); }));
   if (state.detail !== detail || state.detailView !== state.tab || state.selectedRuns[state.tab] !== runID || Number($('#question-filter').value) !== q || $('#result-filter').value !== filter) return;
-  const container = $('#results'); const revision = `${detail.run.status}:${visible.map((r) => `${r.id}:${r.status}:${r.mark}`).join('|')}`;
+  const container = $('#results'); const revision = `${detail.run.status}:${visible.map((r) => `${r.id}:${r.status}:${r.mark}:${r.fingerprint?.collected || 0}`).join('|')}`;
   if (container.dataset.revision === `${runID}:${q}:${filter}:${revision}`) return;
   container.dataset.revision = `${runID}:${q}:${filter}:${revision}`; container.replaceChildren();
   for (const summary of visible) {
@@ -247,7 +337,7 @@ async function renderResults() {
     const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, `输出 ${result.output_tokens || 0} tokens`)); head.append(metrics); card.append(head);
     if (result.error) card.append(el('div', { class: 'error-text' }, result.error));
     const content = el('div'); let preview = !!result.html;
-    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); frame.srcdoc = previewPolicy + result.html; content.append(frame); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; showContent(); card.append(content);
+    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); frame.srcdoc = previewPolicy + result.html; content.append(frame); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges[q]); else showContent(); card.append(content);
     const actions = el('div', { class: 'card-actions' });
     if (result.html) { const toggle = el('button', {}, '预览 / 原文'); toggle.onclick = () => { preview = !preview; showContent(); }; const html = el('button', {}, '下载 HTML'); html.onclick = () => download(`${account?.name}-${question.name}.html`, result.html, 'text/html;charset=utf-8'); actions.append(toggle, html); }
     if (result.answer) { const raw = el('button', {}, '下载原文'); raw.onclick = () => download(`${account?.name}-${question.name}.txt`, result.answer); actions.append(raw); }
@@ -278,9 +368,9 @@ $('#copy-suite').onclick = () => { state.suite.name = $('#suite-name').value; ed
 $('#delete-suite').onclick = guard(async () => { if (!state.suite.id) return; if (!confirm('删除此题组？已创建的任务和历史结果会保留。')) return; await api(`suites/${state.suite.id}`, { method: 'DELETE' }); state.suites = await api('suites'); editSuite(state.suites[0] || blankSuite()); });
 $('#add-question').onclick = () => { state.suite.questions.push({ name: `问题 ${state.suite.questions.length + 1}`, prompt: '', format: 'text' }); renderQuestions(); dirty(); estimate(); };
 $('#save-suite').onclick = guard(async () => { await saveSuite(); notice('题组已保存，下次可以直接使用'); });
-$('#use-suite').onclick = guard(async () => { const suite = await saveSuite(); state.testSuiteID = suite.id; fillSuites(); tab('compose'); notice('题组已保存，选择账户后即可开始测试'); });
+$('#use-suite').onclick = guard(async () => { const suite = await saveSuite(); state.testSuiteID = suite.id; document.querySelector('[name="eval-mode"][value="suite"]').checked = true; fillSuites(); tab('compose'); notice('题组已保存，选择账户后即可开始测试'); });
 $('#test-suite').onchange = () => { state.testSuiteID = $('#test-suite').value; renderTestSuite(); };
-$('#reasoning').onchange = () => { manualReasoning = $('#reasoning').value; renderReasoning(); };
+$('#reasoning').onchange = () => { if ($('#fp-mode').checked) fingerprintReasoning = $('#reasoning').value; else manualReasoning = $('#reasoning').value; renderReasoning(); };
 $('#open-library').onclick = () => tab('library');
 $('#edit-test-suite').onclick = () => { if (testSuite()) editSuite(testSuite()); tab('library'); };
 $('#back-to-test').onclick = () => tab('compose');
@@ -290,7 +380,30 @@ for (const id of accountFilterIDs) $(`#${id}`).addEventListener(id === 'account-
 $('#reset-filters').onclick = () => { for (const id of accountFilterIDs) $(`#${id}`).value = ''; renderAccounts(); };
 $('#select-visible').onclick = () => { visibleAccounts().forEach((a) => state.selected.add(a.id)); renderAccounts(); selectionChanged(); };
 $('#clear-selection').onclick = () => { state.selected.clear(); renderAccounts(); selectionChanged(); };
-$('#start-run').onclick = guard(async () => { if (state.busy) return; if (!state.selected.size) throw new Error('请先选择账户'); const suite = testSuite(); if (!suite) throw new Error('请先到题库保存并选择一个题组'); state.busy = true; estimate(); try { const settings = settingsFromForm(); const run = await api('runs', { method: 'POST', body: JSON.stringify({ suite_id: suite.id, account_ids: [...state.selected], settings }) }); localStorage.setItem('account_eval_settings', JSON.stringify(settings)); tab('compose'); await selectRun(run.id, 'compose'); await refreshRuns(); $('#live-section').scrollIntoView({ behavior: 'smooth', block: 'start' }); notice('任务已加入队列，下方会自动更新进度和结果'); } finally { state.busy = false; estimate(); } });
+document.querySelectorAll('[name="eval-mode"]').forEach((input) => { input.onchange = guard(async () => {
+  renderReasoning();
+  estimate();
+  if ($('#fp-mode').checked) await refreshFingerprintEnvironment();
+}); });
+for (const id of ['fp-count', 'fp-rounds', 'fp-parallel', 'fp-strict']) $(`#${id}`).oninput = estimate;
+$('#start-run').onclick = guard(async () => {
+  if (state.busy || $('#start-run').disabled) return;
+  state.busy = true; estimate();
+  try {
+    const settings = settingsFromForm(), payload = { account_ids: [...state.selected], settings: { ...settings } };
+    if ($('#fp-mode').checked) {
+      payload.settings.fingerprint = fingerprintOptions();
+      payload.name = $('#fp-name').value.trim();
+    }
+    else payload.suite_id = testSuite().id;
+    const run = await api('runs', { method: 'POST', body: JSON.stringify(payload) });
+    localStorage.setItem('account_eval_settings', JSON.stringify(settings));
+    await selectRun(run.id, 'compose');
+    await refreshRuns();
+    $('#live-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    notice('任务已加入队列，下方会自动更新进度和结果');
+  } finally { state.busy = false; estimate(); }
+});
 $('#refresh-runs').onclick = guard(refreshRuns);
 $('#select-all-runs').onchange = () => { state.markedRuns = new Set($('#select-all-runs').checked ? state.runs.filter((r) => !isActiveRun(r)).map((r) => r.id) : []); updateRunSelection(); };
 $('#delete-selected-runs').onclick = guard(() => confirmRunDeletion(state.runs.filter((r) => state.markedRuns.has(r.id))));

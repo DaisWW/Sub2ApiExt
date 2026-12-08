@@ -53,6 +53,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func (s *Server) handler() http.Handler {
 	api := http.NewServeMux()
+	api.HandleFunc("GET /api/fingerprint/environment", func(w http.ResponseWriter, r *http.Request) {
+		jsonReply(w, http.StatusOK, s.engine.fingerprints.status())
+	})
 	api.HandleFunc("GET /api/catalog", func(w http.ResponseWriter, r *http.Request) {
 		a, g, err := s.source.catalog(r.Context())
 		if err != nil {
@@ -213,21 +216,39 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	suites, err := s.store.suites(r.Context())
-	if err != nil {
-		bad(w, 500, "无法读取题库")
-		return
-	}
 	var suite Suite
-	for _, v := range suites {
-		if v.ID == req.SuiteID {
-			suite = v
-			break
+	var challenges [][]FingerprintChallenge
+	if f := req.Settings.Fingerprint; f != nil {
+		if req.SuiteID != "" {
+			bad(w, 400, "指纹识别使用自动生成的挑战，请清除题组")
+			return
 		}
-	}
-	if suite.ID == "" {
-		bad(w, 400, "请先保存题组")
-		return
+		if err := f.validate(); err != nil {
+			bad(w, 400, err.Error())
+			return
+		}
+		var err error
+		suite, challenges, err = f.plan()
+		if err != nil {
+			bad(w, 500, "无法生成指纹挑战")
+			return
+		}
+	} else {
+		suites, err := s.store.suites(r.Context())
+		if err != nil {
+			bad(w, 500, "无法读取题库")
+			return
+		}
+		for _, v := range suites {
+			if v.ID == req.SuiteID {
+				suite = v
+				break
+			}
+		}
+		if suite.ID == "" {
+			bad(w, 400, "请先保存题组")
+			return
+		}
 	}
 	all, _, err := s.source.catalog(r.Context())
 	if err != nil {
@@ -262,6 +283,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	run := Run{ID: newID(), Name: name, Suite: suite, Accounts: accounts, Settings: req.Settings, Status: "queued", CreatedAt: time.Now().UTC()}
+	run.Challenges = challenges
 	cells := []Result{}
 	for _, a := range accounts {
 		for q := range suite.Questions {

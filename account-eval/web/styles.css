@@ -119,6 +119,20 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 input:focus, textarea:focus, select:focus { border-color: var(--blue); }
 input[readonly] { color: var(--muted); }
 input[type="checkbox"] { accent-color: var(--mint); }
+.eval-mode { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; padding: 0; border: 0; }
+.eval-mode legend { margin-bottom: 7px; color: var(--soft); font-size: 12px; }
+.eval-mode label, .fp-check { display: inline-flex; align-items: center; gap: 8px; }
+.eval-mode label { margin: 0; padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; }
+.eval-mode label:has(:checked) { border-color: var(--mint); color: var(--mint); }
+.eval-mode input, .fp-check input { width: 15px; min-height: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--mint); }
+.fingerprint-result { padding: 12px 16px; min-width: 0; overflow-wrap: anywhere; }
+.fp-prediction { font-size: 16px; }
+.fp-model-check { font-size: 13px; color: var(--soft); }
+.fp-ranks { padding-left: 22px; font-size: 13px; }
+.fp-ranks li { padding: 4px; border-bottom: 1px solid var(--line); }
+.fp-ranks small { margin-left: 10px; }
+.fingerprint-result summary { padding: 7px 0; cursor: pointer; font-size: 13px; }
+.fingerprint-result pre { max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 textarea { resize: vertical; min-height: 160px; line-height: 1.75; color: var(--text); }
 .question { margin: 14px 0; padding: 15px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
 .question-top { display: grid; grid-template-columns: minmax(0, 1fr) 90px repeat(3, 28px); gap: 8px; align-items: end; }
