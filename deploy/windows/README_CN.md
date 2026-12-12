@@ -43,13 +43,14 @@ tools\docker-cleanup\
 - 只检查 Docker CLI、Docker Compose 和 Docker 引擎状态
 - 不安装、启动或升级 Docker，不启用 WSL，不修改 Windows 服务或新建计划任务
 - 自动停用旧安装器遗留的 `Sub2API Auto Start` 任务；只处理调用 `C:\ProgramData\Sub2API\manager\AutoStart.ps1` 的任务，正在运行时先停止它再继续部署
-- 第一次运行直接部署 GitHub 最新正式版，不显示升级询问
+- 第一次运行直接部署最新正式版。优先查询 GitHub Releases，失败后按镜像源顺序查找最高的三段数字版本标签，每次查询限时 8 秒
 - 已部署时显示 Docker 版本、Sub2API 当前版本和目标版本
 - 检测到新版本时询问 `y/N`；确认后先创建完整备份，再升级 Sub2API 应用容器
 - 未升级时自动启动或修复当前主栈，随后继续部署三个扩展；单独打开管理器仍保留启动、回退菜单
 - 主服务升级不替换 PostgreSQL 或 Redis；三个扩展每次重新构建并启动
 - 部署与升级直接使用正式版 Docker 镜像，不要求安装 Git，也不需要 `git pull`
-- Windows 部署优先使用官方镜像源；Sub2API、PostgreSQL 和 Redis 下载失败时自动使用 DaoCloud 加速地址；发现旧版目录型 Compose 部署时会保留原目录并安全接管
+- Sub2API 优先复用版本匹配的本地镜像。下载按 [ImageMirrorRepositories](modules/Common.ps1) 的顺序尝试南大、1Panel、DockerProxy、DaoCloud、毫秒镜像，最后尝试官方 GHCR。下载失败、超时或版本校验失败时自动换源，验证通过后使用官方镜像名
+- PostgreSQL 和 Redis 优先使用官方镜像源，下载失败时尝试 DaoCloud。发现旧版目录型 Compose 部署时会保留原目录并安全接管
 - 升级前保存应用镜像以及 PostgreSQL、Redis、配置和应用数据的一致性快照
 - 升级失败时自动恢复升级前备份
 - 同一个入口支持选择历史备份进行回退；回退前会再次备份当前状态

@@ -152,3 +152,63 @@ try {
 } finally {
     Remove-Sub2ApiSafeItem -Path $testRoot -AllowedRoot ([System.IO.Path]::GetTempPath())
 }
+
+& {
+    $context = New-Sub2ApiContext
+    $context.ImageMirrorRepositories = @('first.example/team/app', 'second.example/team/app')
+    $script:calls.Clear()
+    function Invoke-RestMethod {
+        param($Uri, $TimeoutSec, $UserAgent, $ErrorAction)
+        $script:calls.Add($Uri)
+        if ($Uri -eq $context.ReleaseApiUrl) { throw 'timeout' }
+        if ($Uri -eq 'https://first.example/v2/team/app/tags/list') { return @{ tags = @('latest', '1.0.0-rc1') } }
+        return @{ tags = @('0.2.9', '0.2.10', '0.2.11-amd64', '1.0.0-beta') }
+    }
+    $version = Get-Sub2ApiLatestVersion -Context $context
+    Assert-DeploymentTest ($version -eq 'v0.2.10' -and $script:calls.Count -eq 3) 'Use numeric stable tags from the first usable mirror.'
+
+    $official = Get-Sub2ApiImageForVersion -Context $context -Version $version
+    $first = 'first.example/team/app:0.2.10'
+    $second = 'second.example/team/app:0.2.10'
+    $local = @{}
+    $downloads = @{ $second = '0.2.9'; $official = '0.2.10' }
+    function Invoke-Sub2ApiTimedImagePull {
+        param($Image)
+        $script:calls.Add("pull $Image")
+        if ($downloads.ContainsKey($Image)) { $local[$Image] = $downloads[$Image] }
+        return @{ Succeeded = $downloads.ContainsKey($Image) }
+    }
+    function Test-Sub2ApiNative {
+        param($FilePath, $ArgumentList)
+        return $local.ContainsKey($ArgumentList[2])
+    }
+    function Invoke-Sub2ApiNative {
+        param($FilePath, $ArgumentList, [switch]$CaptureOutput, [switch]$Quiet)
+        if ($ArgumentList[1] -eq 'inspect') {
+            $labels = @{ 'org.opencontainers.image.version' = $local[$ArgumentList[2]] }
+            return ConvertTo-Json @{ Config = @{ Labels = $labels } } -Depth 3
+        }
+        $script:calls.Add($ArgumentList -join ' ')
+        $local[$ArgumentList[3]] = $local[$ArgumentList[2]]
+    }
+
+    $script:calls.Clear()
+    $image = Ensure-Sub2ApiImage -Context $context -Version $version
+    Assert-DeploymentTest ($image -eq $official -and ($script:calls -join ',') -eq "pull $first,pull $second,pull $official") 'Skip failed pulls and incorrect versions in order.'
+
+    $local.Clear()
+    $downloads[$first] = '0.2.10'
+    $script:calls.Clear()
+    $image = Ensure-Sub2ApiImage -Context $context -Version $version
+    $cached = Ensure-Sub2ApiImage -Context $context -Version $version
+    Assert-DeploymentTest ($image -eq $official -and $cached -eq $official -and ($script:calls -join ',') -eq "pull $first,image tag $first $official") 'Retag once and reuse the verified local image.'
+
+    $local.Clear()
+    $local[$first] = '0.2.9'
+    $downloads.Clear()
+    $script:calls.Clear()
+    $failed = $false
+    try { Ensure-Sub2ApiImage -Context $context -Version $version } catch { $failed = $true }
+    Assert-DeploymentTest ($failed -and ($script:calls -join ',') -eq "pull $first,pull $second,pull $official") 'Exhaustion must fail without tagging a stale image.'
+    Write-Host 'PASS: release lookup fallback, image priority, version checks, reuse and exhaustion.'
+}

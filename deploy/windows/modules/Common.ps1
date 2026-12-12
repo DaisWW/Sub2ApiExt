@@ -22,7 +22,13 @@ function New-Sub2ApiContext {
         StateFile = Join-Path $runtimeRoot 'deployment.json'
         ProjectName = 'sub2api'
         ImageRepository = 'ghcr.io/wei-shaw/sub2api'
-        ImageMirrorRepository = 'ghcr.m.daocloud.io/wei-shaw/sub2api'
+        ImageMirrorRepositories = @(
+            'ghcr.nju.edu.cn/wei-shaw/sub2api'
+            'docker.1panel.live/weishaw/sub2api'
+            'dockerproxy.net/weishaw/sub2api'
+            'ghcr.m.daocloud.io/wei-shaw/sub2api'
+            'docker.1ms.run/weishaw/sub2api'
+        )
         ReleaseApiUrl = 'https://api.github.com/repos/Wei-Shaw/sub2api/releases/latest'
         ComposeTemplateUrl = 'https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/docker-compose.local.yml'
         EnvTemplateUrl = 'https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/deploy/.env.example'

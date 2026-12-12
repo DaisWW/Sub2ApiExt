@@ -2,12 +2,32 @@ function Get-Sub2ApiLatestVersion {
     param([Parameter(Mandatory = $true)]$Context)
 
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $release = Invoke-RestMethod -Uri $Context.ReleaseApiUrl -Headers @{ 'User-Agent' = 'Sub2API-Windows-Deploy' }
-    $version = Get-Sub2ApiVersionFromText -Text ([string]$release.tag_name)
-    if ([string]::IsNullOrWhiteSpace($version)) {
-        throw 'GitHub Releases did not return a valid Sub2API version.'
+    $request = @{ TimeoutSec = 8; ErrorAction = 'Stop'; UserAgent = 'Sub2API-Windows-Deploy' }
+    try {
+        $release = Invoke-RestMethod -Uri $Context.ReleaseApiUrl @request
+        if ($release.tag_name -match '^v?\d+\.\d+\.\d+$') {
+            return $release.tag_name
+        }
+    } catch {
+        # A mirror can still provide the published version tags.
     }
-    return $version
+
+    Write-Sub2ApiMessage -Level Warning -Message 'GitHub Releases unavailable. Checking Sub2API mirror tags.'
+    foreach ($mirror in $Context.ImageMirrorRepositories) {
+        $registry, $repository = $mirror -split '/', 2
+        try {
+            $result = Invoke-RestMethod -Uri "https://$registry/v2/$repository/tags/list" @request
+            $version = $result.tags | Where-Object { $_ -match '^\d+\.\d+\.\d+$' } |
+                Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+            if ($version) {
+                Write-Sub2ApiMessage -Level Info -Message "Found Sub2API v$version on $registry."
+                return "v$version"
+            }
+        } catch {
+            Write-Sub2ApiMessage -Level Warning -Message "Could not read Sub2API version tags from $registry."
+        }
+    }
+    throw 'No release source returned a valid Sub2API version.'
 }
 
 function Get-Sub2ApiImageForVersion {
@@ -30,7 +50,11 @@ function Test-Sub2ApiVersionedImage {
     }
     $json = Invoke-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'inspect', $Image) -CaptureOutput -Quiet
     $inspect = @($json | ConvertFrom-Json)[0]
-    $imageVersion = [string]$inspect.Config.Labels.'org.opencontainers.image.version'
+    $labels = $inspect.Config.Labels
+    if (-not $labels -or -not $labels.PSObject.Properties['org.opencontainers.image.version']) {
+        return $false
+    }
+    $imageVersion = [string]$labels.'org.opencontainers.image.version'
     return Test-Sub2ApiVersionEqual -Left $imageVersion -Right $Version
 }
 
@@ -49,6 +73,8 @@ function Invoke-Sub2ApiTimedImagePull {
         Write-Sub2ApiMessage -Level Info -Message "Downloading $Image (timeout: ${TimeoutSeconds}s)."
         $process = Start-Process -FilePath $docker -ArgumentList @('pull', $Image) -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
+        # Windows PowerShell needs the handle cached before exit to read ExitCode.
+        $null = $process.Handle
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         $nextNotice = (Get-Date).AddSeconds(15)
         $timedOut = $false
@@ -56,7 +82,6 @@ function Invoke-Sub2ApiTimedImagePull {
         while (-not $process.HasExited) {
             if ((Get-Date) -ge $deadline) {
                 Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-                $process.WaitForExit()
                 $timedOut = $true
                 break
             }
@@ -69,6 +94,7 @@ function Invoke-Sub2ApiTimedImagePull {
             Start-Sleep -Seconds 1
             $process.Refresh()
         }
+        $process.WaitForExit()
 
         $output = @()
         if (Test-Path -LiteralPath $stdoutFile) {
@@ -79,6 +105,7 @@ function Invoke-Sub2ApiTimedImagePull {
         }
         $allDetails = ($output -join [Environment]::NewLine).Trim()
         $details = (($output | Select-Object -Last 20) -join [Environment]::NewLine).Trim()
+        $details = $details -replace '(?i)https?://[^\s"]+', '[registry URL]'
         $imageReady = Test-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'inspect', $Image)
         $pullReportedSuccess = $allDetails -match '(?im)(?:^|\r?\n)\s*Status:\s+(Downloaded newer image|Image is up to date)'
 
@@ -176,33 +203,39 @@ function Ensure-Sub2ApiImage {
     )
 
     $image = Get-Sub2ApiImageForVersion -Context $Context -Version $Version
-    if (Test-Sub2ApiVersionedImage -Image $image -Version $Version) {
-        Write-Sub2ApiMessage -Level Success -Message "Using verified local image $image"
-        return $image
+    $mirrors = @(foreach ($repository in $Context.ImageMirrorRepositories) {
+        "${repository}:$($Version.TrimStart('v'))"
+    })
+
+    $source = $null
+    foreach ($candidate in @($image) + $mirrors) {
+        if (Test-Sub2ApiVersionedImage -Image $candidate -Version $Version) {
+            $source = $candidate
+            break
+        }
     }
 
-    $mirrorImage = "$($Context.ImageMirrorRepository):$($Version.TrimStart('v'))"
-    if (Test-Sub2ApiVersionedImage -Image $mirrorImage -Version $Version) {
-        Invoke-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'tag', $mirrorImage, $image) -Quiet
-        Write-Sub2ApiMessage -Level Success -Message "Using verified local accelerator image $mirrorImage"
-        return $image
+    if (-not $source) {
+        foreach ($candidate in $mirrors + $image) {
+            $pull = Invoke-Sub2ApiTimedImagePull -Image $candidate
+            if (-not $pull.Succeeded) {
+                continue
+            }
+            if (Test-Sub2ApiVersionedImage -Image $candidate -Version $Version) {
+                $source = $candidate
+                break
+            }
+            Write-Sub2ApiMessage -Level Warning -Message "Skipping $candidate because its version could not be verified."
+        }
     }
 
-    $officialPull = Invoke-Sub2ApiTimedImagePull -Image $image
-    if ($officialPull.Succeeded) {
-        return $image
+    if (-not $source) {
+        throw "All image sources failed for $image. The current deployment was not changed."
     }
-
-    Write-Sub2ApiMessage -Level Warning -Message "Official registry was unavailable. Trying the GHCR accelerator: $mirrorImage"
-    if (Test-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'inspect', $mirrorImage)) {
-        $mirrorPull = [pscustomobject]@{ Succeeded = $true; Details = 'Using the local accelerator image.' }
-    } else {
-        $mirrorPull = Invoke-Sub2ApiTimedImagePull -Image $mirrorImage
+    if ($source -ne $image) {
+        Invoke-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'tag', $source, $image) -Quiet
     }
-    if (-not $mirrorPull.Succeeded) {
-        throw "The Sub2API image could not be downloaded. Official registry: $($officialPull.Details) Accelerator: $($mirrorPull.Details) The current deployment was not changed."
-    }
-    Invoke-Sub2ApiNative -FilePath 'docker' -ArgumentList @('image', 'tag', $mirrorImage, $image) -Quiet
+    Write-Sub2ApiMessage -Level Success -Message "Using verified Sub2API image $source"
     return $image
 }
 
