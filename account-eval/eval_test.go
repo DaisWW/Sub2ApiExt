@@ -135,7 +135,9 @@ func TestExactAccountRequestAndProxyBoundary(t *testing.T) {
 	defer up.Close()
 	a := CredentialAccount{Account: Account{ID: 7, Platform: "openai", Type: "api_key"}, Credentials: map[string]any{"api_key": "secret-key", "base_url": up.URL + "/v1", "model_mapping": map[string]any{"alias": "real-model"}}}
 	s := Settings{Models: map[string]string{"openai": "alias"}, MaxTokens: 2000, Reasoning: "high"}
-	r := (&Evaluator{allowPrivate: true}).evaluate(context.Background(), a, s, Question{Prompt: "draw a pelican", Format: "html"})
+	evaluator := Evaluator{allowPrivate: true, direct: newDirectClient(true)}
+	defer evaluator.direct.CloseIdleConnections()
+	r := evaluator.evaluate(context.Background(), a, s, Question{Prompt: "draw a pelican", Format: "html"})
 	if r.Status != "completed" || r.Model != "real-model" || strings.Contains(r.Answer, "secret-key") || r.HTML == "" {
 		t.Fatalf("result: %+v", r)
 	}
@@ -147,13 +149,13 @@ func TestExactAccountRequestAndProxyBoundary(t *testing.T) {
 		t.Fatalf("private target allowed: %+v", r)
 	}
 	a.ProxyError = "账户代理不可用，已停止请求"
-	r = (&Evaluator{allowPrivate: true}).evaluate(context.Background(), a, s, Question{Prompt: "must not reach"})
+	r = evaluator.evaluate(context.Background(), a, s, Question{Prompt: "must not reach"})
 	if r.Error != a.ProxyError {
 		t.Fatalf("proxy fail open: %+v", r)
 	}
 	a.ProxyError = ""
 	a.ProxyURL = "socks4://127.0.0.1:9"
-	r = (&Evaluator{allowPrivate: true}).evaluate(context.Background(), a, s, Question{Prompt: "must not reach"})
+	r = evaluator.evaluate(context.Background(), a, s, Question{Prompt: "must not reach"})
 	if r.Status != "failed" {
 		t.Fatal("invalid proxy fell back to direct")
 	}
@@ -309,7 +311,7 @@ func TestEvaluatorDistinguishesDisconnectAndUnavailable(t *testing.T) {
 				if r.Status != "failed" || !strings.Contains(r.Error, "HTTP 503") || !strings.Contains(r.Error, "可重试失败项") || len(calls) != 1 {
 					t.Fatalf("unavailable request misreported or replayed: %+v calls=%d", r, len(calls))
 				}
-			} else if r.Status != "incomplete" || r.Answer != "partial" || (mode == "disconnect" && !strings.Contains(r.Error, "unexpected EOF")) {
+			} else if r.Status != "incomplete" || r.Answer != "partial" || !strings.Contains(r.Error, "unexpected EOF") || len(calls) != 1 {
 				t.Fatalf("partial response misreported: %+v", r)
 			}
 			if strings.Contains(r.Error, "secret-key") {

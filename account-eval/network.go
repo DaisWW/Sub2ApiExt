@@ -42,8 +42,29 @@ func safeDialContext(allowPrivate bool) func(context.Context, string, string) (n
 		if err != nil {
 			return nil, err
 		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(addresses[0].IP.String(), port))
+		ctx, cancel := context.WithTimeout(ctx, dialer.Timeout)
+		defer cancel()
+		return dialPublicAddresses(ctx, network, port, addresses, dialer.DialContext)
 	}
+}
+
+// Split the remaining connect budget across validated IPs, before sending any HTTP data.
+func dialPublicAddresses(ctx context.Context, network, port string, addresses []net.IPAddr, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	deadline, _ := ctx.Deadline()
+	var err error
+	for i, address := range addresses {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(addresses)-i))
+		var conn net.Conn
+		conn, err = dial(attempt, network, net.JoinHostPort(address.IP.String(), port))
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
 }
 
 func validateResolvedHost(ctx context.Context, raw string, allowPrivate bool) error {

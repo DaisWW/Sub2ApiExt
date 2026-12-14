@@ -105,8 +105,7 @@ func TestLiveAccountBatch(t *testing.T) {
 		t.Fatal("live administrator login failed")
 	}
 	store := testStore(t)
-	evaluator := &Evaluator{}
-	engine := &Engine{store: store, load: source.credential, evaluate: evaluator.evaluate, wake: make(chan struct{}, 1)}
+	engine := &Engine{store: store, load: source.credential, wake: make(chan struct{}, 1)}
 	done := make(chan error, 1)
 	go func() { done <- engine.loop(ctx) }()
 	defer func() {

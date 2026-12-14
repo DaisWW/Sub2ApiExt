@@ -117,7 +117,7 @@ func TestLiveFingerprintWorker(t *testing.T) {
 		dir = t.TempDir()
 	}
 	cache := filepath.Join(dir, "lmfpd", "data.bin")
-	e := &Engine{store: s, load: source.credential, evaluate: (&Evaluator{allowPrivate: os.Getenv("EVAL_ALLOW_PRIVATE_HOSTS") == "true"}).evaluate,
+	e := &Engine{store: s, load: source.credential, allowPrivate: os.Getenv("EVAL_ALLOW_PRIVATE_HOSTS") == "true",
 		fingerprints: fingerprintLibrary{cache: cache}, wake: make(chan struct{}, 1)}
 	var ids []int64
 	for _, raw := range strings.Split(selected, ",") {

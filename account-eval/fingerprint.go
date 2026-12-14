@@ -110,7 +110,7 @@ type FingerprintResult struct {
 	Analysis  *lmfpd.Analysis     `json:"analysis,omitempty"`
 }
 
-func (e *Engine) fingerprintRound(ctx context.Context, d *lmfpd.Detector, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
+func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
 	f := s.Fingerprint
 	start := time.Now()
 	report := &FingerprintResult{Build: d.BuiltAt(), Samples: make([]FingerprintSample, len(challenges))}

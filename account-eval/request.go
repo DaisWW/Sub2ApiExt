@@ -16,7 +16,10 @@ import (
 	xproxy "golang.org/x/net/proxy"
 )
 
-type Evaluator struct{ allowPrivate bool }
+type Evaluator struct {
+	allowPrivate bool
+	direct       *http.Client
+}
 
 func credentialString(c map[string]any, keys ...string) string {
 	for _, key := range keys {
@@ -250,22 +253,31 @@ func buildRequest(ctx context.Context, a CredentialAccount, s Settings, prompt s
 	return req, model, protocol, nil
 }
 
-func upstreamClient(ctx context.Context, target, proxyRaw string, allowPrivate bool) (*http.Client, func(), error) {
-	if err := validateTargetURL(target, allowPrivate); err != nil {
-		return nil, nil, fmt.Errorf("上游地址不在允许范围")
-	}
-	if err := validateResolvedHost(ctx, target, allowPrivate); err != nil {
-		return nil, nil, fmt.Errorf("上游 DNS 解析失败或指向私网")
-	}
+func newDirectClient(allowPrivate bool) *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.Proxy = nil
 	t.DialContext = safeDialContext(allowPrivate)
 	// The per-question context bounds both header waits and response reads.
 	t.ResponseHeaderTimeout = 0
+	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("禁止携带账户凭据重定向") }}
+}
+
+func (e *Evaluator) upstreamClient(ctx context.Context, target, proxyRaw string) (*http.Client, error) {
+	if err := validateTargetURL(target, e.allowPrivate); err != nil {
+		return nil, fmt.Errorf("上游地址不在允许范围")
+	}
+	if err := validateResolvedHost(ctx, target, e.allowPrivate); err != nil {
+		return nil, fmt.Errorf("上游 DNS 解析失败或指向私网")
+	}
+	if proxyRaw == "" && e.direct != nil {
+		return e.direct, nil
+	}
+	client := newDirectClient(e.allowPrivate)
 	if proxyRaw != "" {
+		t := client.Transport.(*http.Transport)
 		u, err := url.Parse(proxyRaw)
 		if err != nil || u.Hostname() == "" || u.Port() == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-			return nil, nil, fmt.Errorf("账户代理地址无效")
+			return nil, fmt.Errorf("账户代理地址无效")
 		}
 		direct := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		switch u.Scheme {
@@ -280,18 +292,18 @@ func upstreamClient(ctx context.Context, target, proxyRaw string, allowPrivate b
 			}
 			d, err := xproxy.SOCKS5("tcp", u.Host, auth, direct)
 			if err != nil {
-				return nil, nil, fmt.Errorf("无法使用账户代理")
+				return nil, fmt.Errorf("无法使用账户代理")
 			}
 			cd, ok := d.(xproxy.ContextDialer)
 			if !ok {
-				return nil, nil, fmt.Errorf("代理不支持取消请求")
+				return nil, fmt.Errorf("代理不支持取消请求")
 			}
 			t.DialContext = cd.DialContext
 		default:
-			return nil, nil, fmt.Errorf("不支持的账户代理协议")
+			return nil, fmt.Errorf("不支持的账户代理协议")
 		}
 	}
-	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return fmt.Errorf("禁止携带账户凭据重定向") }}, t.CloseIdleConnections, nil
+	return client, nil
 }
 
 func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Settings, q Question) Result {
@@ -303,12 +315,14 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 		r.Error = err.Error()
 		return r
 	}
-	client, closeClient, err := upstreamClient(ctx, req.URL.String(), a.ProxyURL, e.allowPrivate)
+	client, err := e.upstreamClient(ctx, req.URL.String(), a.ProxyURL)
 	if err != nil {
 		r.Error = err.Error()
 		return r
 	}
-	defer closeClient()
+	if client != e.direct {
+		defer client.CloseIdleConnections()
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		r.Error = "上游连接失败：" + upstreamErrorReason(err)

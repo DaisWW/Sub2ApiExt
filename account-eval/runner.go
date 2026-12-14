@@ -15,6 +15,7 @@ type Engine struct {
 	store        *Store
 	load         func(context.Context, int64) (CredentialAccount, error)
 	evaluate     func(context.Context, CredentialAccount, Settings, Question) Result
+	allowPrivate bool
 	mu           sync.Mutex
 	cancel       context.CancelFunc
 	current      string
@@ -118,14 +119,22 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 	return nil
 }
 
-func (e *Engine) ask(ctx context.Context, accountID int64, s Settings, q Question) Result {
+type accountWorker struct {
+	*Engine
+	upstream Evaluator
+}
+
+func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q Question) Result {
 	requestCtx, cancel := context.WithTimeout(ctx, time.Duration(s.Timeout)*time.Second)
 	defer cancel()
 	a, err := e.load(requestCtx, accountID)
 	if err != nil {
 		return Result{Status: "failed", Error: "无法读取账户凭据"}
 	}
-	return e.evaluate(requestCtx, a, s, q)
+	if e.evaluate != nil {
+		return e.evaluate(requestCtx, a, s, q)
+	}
+	return e.upstream.evaluate(requestCtx, a, s, q)
 }
 
 func (e *Engine) runBatch(ctx context.Context, id string) error {
@@ -173,7 +182,9 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for list := range work {
+			runAccount := func(list []Result) {
+				worker := accountWorker{Engine: e, upstream: Evaluator{allowPrivate: e.allowPrivate, direct: newDirectClient(e.allowPrivate)}}
+				defer worker.upstream.direct.CloseIdleConnections()
 				for _, cell := range list {
 					if workerCtx.Err() != nil {
 						return
@@ -198,13 +209,13 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					case prepareErr != nil:
 						out = Result{Status: "failed", Error: prepareErr.Error()}
 					case detector != nil:
-						out, err = e.fingerprintRound(workerCtx, detector, cell, r.Settings, r.Challenges[cell.Question])
+						out, err = worker.fingerprintRound(workerCtx, detector, cell, r.Settings, r.Challenges[cell.Question])
 						if err != nil {
 							failed(err)
 							return
 						}
 					default:
-						out = e.ask(workerCtx, cell.AccountID, r.Settings, r.Suite.Questions[cell.Question])
+						out = worker.ask(workerCtx, cell.AccountID, r.Settings, r.Suite.Questions[cell.Question])
 					}
 					out.ID = cell.ID
 					out.RunID = id
@@ -222,6 +233,12 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					}
 					persistCancel()
 				}
+			}
+			for list := range work {
+				if workerCtx.Err() != nil {
+					return
+				}
+				runAccount(list)
 			}
 		}()
 	}
