@@ -456,6 +456,15 @@ func TestDynamicPendingTargetReplaysAfterSuccessfulPublishBeforeSave(t *testing.
 	syncer.logger = log.New(io.Discard, "", 0)
 	group := source.channels[0].Group
 	report := newSyncReport("group", source.channels)
+	syncer.config.DryRun = true
+	if err := syncer.RunOnce(context.Background(), time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := store.Load()
+	if err != nil || len(putRates) != 0 || !syncer.state.DynamicGroups[24].HasPendingTarget || !preview.DynamicGroups[24].HasPendingTarget || preview.DynamicGroups[24].PendingTarget != 0.17 {
+		t.Fatalf("preview consumed pending target: puts=%v err=%v", putRates, err)
+	}
+	syncer.config.DryRun = false
 	syncer.publishDynamicChange(context.Background(), &group, loaded.DynamicGroups[24], 0.17, 0.15, 0.15, 0.15, "重放", dynamicUsageSummary{}, report)
 	if loaded.DynamicGroups[24].HasPendingTarget {
 		t.Fatal("successful publish did not clear in-memory pending target")
@@ -593,5 +602,27 @@ func TestDynamicBootstrapPreservesPendingRetryFailureEvidence(t *testing.T) {
 	}
 	if row.window != "待发布重试" || row.detail != "待发布目标=0.1700" {
 		t.Fatalf("pending retry evidence was overwritten: %+v", row)
+	}
+}
+
+func TestGroupPreviewOwnsAllMutableCostEvidence(t *testing.T) {
+	state := newState()
+	state.Rules["rule"] = &RuleState{CandidateCount: 1}
+	group := newDynamicGroupState()
+	group.LastUsageID = 100
+	group.Fast.AccountBase[1] = 2
+	group.Slow.AccountBase[1] = 3
+	group.LastAccountRates[1] = 0.15
+	state.DynamicGroups[24] = group
+	preview := state.groupPreview()
+	preview.Rules["rule"].CandidateCount++
+	previewGroup := preview.DynamicGroups[24]
+	previewGroup.LastUsageID++
+	previewGroup.Fast.AccountBase[1]++
+	previewGroup.Slow.AccountBase[1]++
+	previewGroup.LastAccountRates[1] = 0.17
+	if state.Rules["rule"].CandidateCount != 1 || group.LastUsageID != 100 ||
+		group.Fast.AccountBase[1] != 2 || group.Slow.AccountBase[1] != 3 || group.LastAccountRates[1] != 0.15 {
+		t.Fatal("group preview modified stored evidence")
 	}
 }

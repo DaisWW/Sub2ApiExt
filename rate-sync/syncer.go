@@ -64,9 +64,17 @@ func (s *Syncer) runCycle(ctx context.Context, now time.Time) (bool, error) {
 	if err := s.initializeImageCreaterRates(channels); err != nil {
 		return false, err
 	}
+	previewGroup := s.config.DryRun && s.syncTarget() == "group"
+	if previewGroup {
+		original := s.state
+		s.state = original.groupPreview()
+		defer func() { s.state = original }()
+	}
 	stats := s.syncDiscoveredChannels(ctx, channels, now, report)
-	if err := s.store.Save(s.state); err != nil {
-		return false, err
+	if !previewGroup {
+		if err := s.store.Save(s.state); err != nil {
+			return false, err
+		}
 	}
 	s.logger.Printf(
 		"同步检查完成: 可用绑定=%d 已检查=%d 检查正常=%d 暂不自动=%d 失败=%d 耗时=%s",

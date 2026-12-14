@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 )
@@ -184,4 +185,25 @@ func newState() *State {
 		DynamicGroups:     make(map[int64]*DynamicGroupState),
 		ImageCreaterHosts: make(map[string]*ImageCreaterHostState),
 	}
+}
+
+// Group checks update rule candidates and dynamic cost memories in place.
+func (s *State) groupPreview() *State {
+	preview := newState()
+	for key, original := range s.Rules {
+		if original != nil {
+			rule := *original
+			preview.Rules[key] = &rule
+		}
+	}
+	for id, original := range s.DynamicGroups {
+		if original != nil {
+			group := *original
+			group.Fast.AccountBase = maps.Clone(original.Fast.AccountBase)
+			group.Slow.AccountBase = maps.Clone(original.Slow.AccountBase)
+			group.LastAccountRates = maps.Clone(original.LastAccountRates)
+			preview.DynamicGroups[id] = &group
+		}
+	}
+	return preview
 }
