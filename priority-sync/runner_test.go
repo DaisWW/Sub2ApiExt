@@ -1171,3 +1171,107 @@ func testRecommendationByID(t *testing.T, recommendations []Recommendation, id i
 	t.Fatalf("recommendation %d not found", id)
 	return Recommendation{}
 }
+
+func TestPriorityWriteRecovery(t *testing.T) {
+	now := nowForTest()
+	for _, mode := range []string{"normal", "rollback", "start", "end"} {
+		t.Run(mode, func(t *testing.T) {
+			var config Config
+			var snapshot []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				data, err := os.ReadFile(config.StateFile)
+				if err != nil {
+					t.Error(err)
+				}
+				snapshot = data
+				io.WriteString(w, `{"code":0}`)
+			}))
+			defer server.Close()
+			config = testRunnerConfig(t, server.URL, false)
+			r := NewRunner(config, &fakeMetricsSource{}, server.Client(), nil, nil)
+			rec := Recommendation{
+				ID: 7, CurrentPriority: 80, RecommendedPriority: 60,
+				applyImmediately: mode != "normal", Exploration: mode == "start" || mode == "end",
+				explorationStart: mode == "start", explorationEnd: mode == "end",
+				reliabilityRollback: mode == "rollback",
+			}
+			if mode == "end" {
+				r.state.Exploration = &explorationState{AccountID: 7, OriginalPriority: 60, StartedAt: timePtr(now)}
+			}
+			if n, _ := r.applyRecommendations(context.Background(), []Recommendation{rec}, "secret", now); n != 1 {
+				t.Fatal("missing PUT")
+			}
+			if bytes.Contains(snapshot, []byte("secret")) {
+				t.Fatal("credential in state")
+			}
+			for _, current := range []int{60, 80, 70} {
+				var saved syncState
+				if err := json.Unmarshal(snapshot, &saved); err != nil {
+					t.Fatal(err)
+				}
+				if len(saved.PendingWrites) != 1 {
+					t.Fatal("missing write intent")
+				}
+				restarted := NewRunner(config, &fakeMetricsSource{}, server.Client(), &saved, nil)
+				restarted.reconcilePriorityWrites([]AccountMetrics{{ID: 7, CurrentPriority: current}}, now.Add(time.Minute))
+				state := saved.Accounts[7]
+				if len(saved.PendingWrites) != 0 || (state.LastAppliedAt != nil) != (current == 60) {
+					t.Fatalf("current=%d state=%+v", current, state)
+				}
+				if current == 60 && (!state.LastAppliedAt.Equal(now) || state.CandidateCount != 0 || (mode == "rollback" && state.LastReliabilityRollbackAt == nil)) {
+					t.Fatal("incorrect cooldown or failure evidence")
+				}
+				if (saved.Exploration != nil) != (mode == "start" && current == 60 || mode == "end" && current != 60) {
+					t.Fatalf("current=%d lease=%+v", current, saved.Exploration)
+				}
+				if mode == "start" && current == 60 && saved.Exploration.OriginalPriority != 80 {
+					t.Fatal("lost original priority")
+				}
+			}
+		})
+	}
+}
+
+func TestWriteHealth(t *testing.T) {
+	cfg := testRunnerConfig(t, "", false)
+	var state syncState
+	for i, status := range []string{"failed", "missing-key", "failed", "cooldown", "pending", "cost-observing"} {
+		state.recordWriteHealth([]Recommendation{{ApplyStatus: status}})
+		if err := saveReport(cfg.ReportFile, PriorityReport{WriteFailureCycles: state.WriteFailureCycles}); err != nil {
+			t.Fatal(err)
+		}
+		if (healthCheck(cfg) != nil) != (i == 2) {
+			t.Fatalf("unexpected health at %d (%s)", i, status)
+		}
+	}
+}
+
+func TestPreviewReconciliationDoesNotMutatePendingWrite(t *testing.T) {
+	now := nowForTest()
+	state := &syncState{WriteFailureCycles: 2, PendingWrites: map[int64]priorityWrite{
+		7: {Account: accountState{LastApplied: 60, LastAppliedAt: timePtr(now)}, Start: &explorationState{AccountID: 7, StartedAt: timePtr(now)}},
+	}}
+	preview := cloneSyncState(state)
+	(&Runner{state: preview}).reconcilePriorityWrites([]AccountMetrics{{ID: 7, CurrentPriority: 60}}, now)
+	*preview.Accounts[7].LastAppliedAt = now.Add(time.Hour)
+	*preview.Exploration.StartedAt = now.Add(time.Hour)
+	intent := state.PendingWrites[7]
+	if preview.WriteFailureCycles != 2 || intent.Start == nil || !intent.Start.StartedAt.Equal(now) || !intent.Account.LastAppliedAt.Equal(now) {
+		t.Fatal("preview aliased or discarded write evidence")
+	}
+}
+
+func TestWriteRequiresDurableIntent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("sent priority before persisting intent")
+	}))
+	defer server.Close()
+	cfg := testRunnerConfig(t, server.URL, false)
+	cfg.StateFile = t.TempDir()
+	r := NewRunner(cfg, &fakeMetricsSource{}, server.Client(), nil, nil)
+	recs := []Recommendation{{ID: 7, CurrentPriority: 80, RecommendedPriority: 60, applyImmediately: true}}
+	r.applyRecommendations(context.Background(), recs, "secret", nowForTest())
+	if recs[0].ApplyStatus != "failed" || len(r.state.PendingWrites) != 0 || r.state.Accounts[7].LastAppliedAt != nil {
+		t.Fatal("write not blocked by state failure")
+	}
+}

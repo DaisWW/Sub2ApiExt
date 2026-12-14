@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -107,6 +108,20 @@ func healthCheck(config Config) error {
 	}
 	if time.Since(info.ModTime()) > maxAge {
 		return fmt.Errorf("报告已超过 %s 未更新", maxAge)
+	}
+	data, err := os.ReadFile(config.ReportFile)
+	if err != nil {
+		return fmt.Errorf("读取优先级报告: %w", err)
+	}
+	var report struct {
+		DryRun             bool `json:"dry_run"`
+		WriteFailureCycles int  `json:"write_failure_cycles"`
+	}
+	if err := json.Unmarshal(data, &report); err != nil {
+		return fmt.Errorf("解析优先级报告: %w", err)
+	}
+	if !report.DryRun && report.WriteFailureCycles >= 3 {
+		return fmt.Errorf("连续 %d 轮优先级写入失败，请检查管理接口和密钥配置", report.WriteFailureCycles)
 	}
 	return nil
 }

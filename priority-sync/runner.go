@@ -66,6 +66,7 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) error {
 		r.state = cloneSyncState(r.state)
 		defer func() { r.state = originalState }()
 	}
+	r.reconcilePriorityWrites(accounts, now)
 	r.prepareStrategyState(now)
 	accounts, excluded := r.filterExcludedAccounts(accounts)
 	accounts = r.includeExpiredMissingRecovery(accounts, now)
@@ -100,16 +101,18 @@ func (r *Runner) RunOnce(ctx context.Context, now time.Time) error {
 	}
 	changed, pending := r.applyRecommendations(ctx, recommendations, apiKey, now)
 	if !r.config.DryRun {
+		r.state.recordWriteHealth(recommendations)
 		if err := saveState(r.config.StateFile, r.state); err != nil {
 			return err
 		}
 	}
 	report := PriorityReport{
-		GeneratedAt: now,
-		WindowStart: now.Add(-window),
-		WindowEnd:   now,
-		DryRun:      r.config.DryRun,
-		Accounts:    recommendations,
+		GeneratedAt:        now,
+		WindowStart:        now.Add(-window),
+		WindowEnd:          now,
+		DryRun:             r.config.DryRun,
+		Accounts:           recommendations,
+		WriteFailureCycles: r.state.WriteFailureCycles,
 	}
 	if err := saveReport(r.config.ReportFile, report); err != nil {
 		return err
@@ -254,6 +257,11 @@ func (r *Runner) prepareExploration(accounts []AccountMetrics, recommendations [
 			recommendation.RecommendedPriority = recommendation.CurrentPriority
 			recommendation.Reason += "；恢复退避中，暂停提升"
 		}
+	}
+	for _, pending := range r.state.PendingWrites {
+		if pending.Start != nil {
+			return
+		} // A missing account may still own the trial slot.
 	}
 	if exploration := r.state.Exploration; exploration != nil {
 		account, exists := byID[exploration.AccountID]
@@ -681,34 +689,11 @@ func (r *Runner) applyRecommendations(ctx context.Context, recommendations []Rec
 			} else {
 				recommendation.ApplyStatus = "exploration-started"
 			}
-			state.LastExploredAt = timePtr(now)
-			if recommendation.recoveryProgressive && priorityChanged {
-				state.RecoveryOriginalPriority = recommendation.CurrentPriority
+			if !priorityChanged {
+				r.state.Exploration = startLease(&state, recommendation, now, false)
+				r.state.ExplorationCursor = recommendation.ID
 			}
 			r.state.Accounts[recommendation.ID] = state
-			r.state.Exploration = &explorationState{
-				AccountID:                    recommendation.ID,
-				OriginalPriority:             recommendation.CurrentPriority,
-				StartedAt:                    timePtr(now),
-				Recovery:                     recommendation.Recovery,
-				RecoveryAnchorCostPerMillion: recommendation.RecoveryAnchorCostPerMillion,
-				RecoveryPeerCount:            recommendation.RecoveryPeerCount,
-				RecoveryTargetPriority:       recommendation.AnchorPriority,
-				RecoveryBaselineFailures:     recommendation.recoveryBaselineFailures,
-				RecoveryProgressive:          recommendation.recoveryProgressive,
-				RecoveryPriority:             recommendation.RecommendedPriority,
-				RecoveryLastSuccessAt:        cloneTimePtr(recommendation.recoveryLastSuccessAt),
-				RecoveryLastFailureAt:        cloneTimePtr(recommendation.recoveryLastFailureAt),
-			}
-			if recommendation.recoveryProgressive && state.RecoveryOriginalPriority > recommendation.CurrentPriority {
-				r.state.Exploration.OriginalPriority = state.RecoveryOriginalPriority
-				// Insufficient samples may accumulate at the same written
-				// priority; successful steps start a fresh observation period.
-				if state.LastAppliedAt != nil {
-					r.state.Exploration.StartedAt = cloneTimePtr(state.LastAppliedAt)
-				}
-			}
-			r.state.ExplorationCursor = recommendation.ID
 			if priorityChanged {
 				changed++
 			}
@@ -747,14 +732,7 @@ func (r *Runner) applyRecommendations(ctx context.Context, recommendations []Rec
 				continue
 			}
 			if isActiveExploration && recommendation.explorationEnd {
-				r.finishExploration(recommendation, &state, now)
 				activeExplorationID = 0
-				recommendation.ApplyStatus = explorationEndStatus(recommendation)
-			} else if recommendation.Recovery && recommendation.recoveryOutcome != "" {
-				recordRecoveryOutcome(&state, recommendation.recoveryOutcome, now, true)
-				recommendation.ApplyStatus = explorationEndStatus(recommendation)
-			} else {
-				recommendation.ApplyStatus = "updated"
 			}
 			r.state.Accounts[recommendation.ID] = state
 			changed++
@@ -806,11 +784,7 @@ func (r *Runner) applyRecommendations(ctx context.Context, recommendations []Rec
 			continue
 		}
 		if isActiveExploration && recommendation.explorationEnd {
-			r.finishExploration(recommendation, &state, now)
 			activeExplorationID = 0
-			recommendation.ApplyStatus = explorationEndStatus(recommendation)
-		} else {
-			recommendation.ApplyStatus = "updated"
 		}
 		r.state.Accounts[recommendation.ID] = state
 		changed++
@@ -871,13 +845,17 @@ func (r *Runner) finishExploration(recommendation *Recommendation, state *accoun
 	if r == nil || r.state == nil || r.state.Exploration == nil {
 		return
 	}
-	if r.state.Exploration.Recovery && recommendation != nil && state != nil && !recommendation.recoveryCompleted {
-		if r.state.Exploration.RecoveryProgressive && recommendation.RecommendedPriority < recommendation.CurrentPriority {
+	finishLease(r.state.Exploration, recommendation, state, now)
+	r.state.Exploration = nil
+}
+
+func finishLease(lease *explorationState, recommendation *Recommendation, state *accountState, now time.Time) {
+	if lease.Recovery && recommendation != nil && state != nil && !recommendation.recoveryCompleted {
+		if lease.RecoveryProgressive && recommendation.RecommendedPriority < recommendation.CurrentPriority {
 			state.RecoveryOriginalPriority = recommendation.CurrentPriority
 		}
-		recordRecoveryOutcome(state, recommendation.recoveryOutcome, now, r.state.Exploration.RecoveryProgressive)
+		recordRecoveryOutcome(state, recommendation.recoveryOutcome, now, lease.RecoveryProgressive)
 	}
-	r.state.Exploration = nil
 }
 
 func recordRecoveryOutcome(state *accountState, outcome string, now time.Time, progressive bool) {
@@ -990,8 +968,21 @@ func (r *Runner) applyPriorityUpdate(ctx context.Context, recommendation *Recomm
 		r.logger.Warn("缺少 Admin API Key，跳过账户优先级写入", "account", accountLabel(recommendation.Name, recommendation.ID))
 		return false
 	}
+	intent := r.planPriorityWrite(recommendation, priority, now, *state)
+	if r.state.PendingWrites == nil {
+		r.state.PendingWrites = make(map[int64]priorityWrite)
+	}
+	r.state.PendingWrites[recommendation.ID] = intent
+	r.state.Accounts[recommendation.ID] = *state
+	if err := saveState(r.config.StateFile, r.state); err != nil {
+		delete(r.state.PendingWrites, recommendation.ID)
+		recommendation.ApplyStatus = "failed"
+		r.logger.Error("无法保存优先级写入计划，跳过写入", "account_id", recommendation.ID, "error", err)
+		return false
+	}
 	if err := r.admin.updatePriority(ctx, apiKey, recommendation.ID, priority); err != nil {
 		if isAdminAccountNotFound(err) {
+			delete(r.state.PendingWrites, recommendation.ID)
 			recommendation.ApplyStatus = "not-found"
 			r.logger.Warn("账户已不存在，跳过优先级写入", "account", accountLabel(recommendation.Name, recommendation.ID), "error", err)
 		} else {
@@ -1000,13 +991,12 @@ func (r *Runner) applyPriorityUpdate(ctx context.Context, recommendation *Recomm
 		}
 		return false
 	}
-	recordReliabilityObservation(state, recommendation, now)
-	state.LastAppliedAt = timePtr(now)
-	state.LastApplied = priority
-	state.CandidatePriority = 0
-	state.CandidateCount = 0
-	state.CandidateSince = nil
+	r.commitPriorityWrite(recommendation.ID, intent)
+	*state = intent.Account
 	recommendation.ApplyStatus = "updated"
+	if intent.End || (recommendation.applyImmediately && recommendation.Recovery && recommendation.recoveryOutcome != "") {
+		recommendation.ApplyStatus = explorationEndStatus(recommendation)
+	}
 	return true
 }
 

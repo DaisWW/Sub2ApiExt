@@ -3,16 +3,19 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
 )
 
 type syncState struct {
-	Strategy          string                 `json:"strategy,omitempty"`
-	Accounts          map[int64]accountState `json:"accounts"`
-	Exploration       *explorationState      `json:"exploration,omitempty"`
-	ExplorationCursor int64                  `json:"exploration_cursor,omitempty"`
+	PendingWrites      map[int64]priorityWrite `json:"pending_writes,omitempty"`
+	WriteFailureCycles int                     `json:"write_failure_cycles,omitempty"`
+	Strategy           string                  `json:"strategy,omitempty"`
+	Accounts           map[int64]accountState  `json:"accounts"`
+	Exploration        *explorationState       `json:"exploration,omitempty"`
+	ExplorationCursor  int64                   `json:"exploration_cursor,omitempty"`
 }
 
 type explorationState struct {
@@ -59,51 +62,43 @@ func cloneSyncState(source *syncState) *syncState {
 	if source == nil {
 		return &syncState{Accounts: make(map[int64]accountState)}
 	}
-	clone := &syncState{
-		Strategy:          source.Strategy,
-		Accounts:          make(map[int64]accountState, len(source.Accounts)),
-		ExplorationCursor: source.ExplorationCursor,
-	}
+	clone := *source
+	clone.Accounts = make(map[int64]accountState, len(source.Accounts))
 	for id, account := range source.Accounts {
-		clone.Accounts[id] = accountState{
-			CandidatePriority:         account.CandidatePriority,
-			CandidateCount:            account.CandidateCount,
-			CandidateSince:            cloneTimePtr(account.CandidateSince),
-			LastSeenAt:                cloneTimePtr(account.LastSeenAt),
-			LastAppliedAt:             cloneTimePtr(account.LastAppliedAt),
-			LastApplied:               account.LastApplied,
-			LastExploredAt:            cloneTimePtr(account.LastExploredAt),
-			RecoveryFailures:          account.RecoveryFailures,
-			LastRecoveryFailureAt:     cloneTimePtr(account.LastRecoveryFailureAt),
-			RecoveryOriginalPriority:  account.RecoveryOriginalPriority,
-			RecoveryRetryAt:           cloneTimePtr(account.RecoveryRetryAt),
-			LastReliabilityFailureAt:  cloneTimePtr(account.LastReliabilityFailureAt),
-			LastReliabilityRollbackAt: cloneTimePtr(account.LastReliabilityRollbackAt),
-			ReliabilityHighSince:      cloneTimePtr(account.ReliabilityHighSince),
-			LastCostPerMillion:        account.LastCostPerMillion,
-			LastCacheHitRate:          account.LastCacheHitRate,
-			HasCostBaseline:           account.HasCostBaseline,
-			HasCacheBaseline:          account.HasCacheBaseline,
-			PromotionFrozenCycles:     account.PromotionFrozenCycles,
-		}
+		clone.Accounts[id] = cloneAccountState(account)
 	}
-	if source.Exploration != nil {
-		clone.Exploration = &explorationState{
-			AccountID:                    source.Exploration.AccountID,
-			OriginalPriority:             source.Exploration.OriginalPriority,
-			StartedAt:                    cloneTimePtr(source.Exploration.StartedAt),
-			Recovery:                     source.Exploration.Recovery,
-			RecoveryAnchorCostPerMillion: source.Exploration.RecoveryAnchorCostPerMillion,
-			RecoveryPeerCount:            source.Exploration.RecoveryPeerCount,
-			RecoveryTargetPriority:       source.Exploration.RecoveryTargetPriority,
-			RecoveryBaselineFailures:     source.Exploration.RecoveryBaselineFailures,
-			RecoveryProgressive:          source.Exploration.RecoveryProgressive,
-			RecoveryPriority:             source.Exploration.RecoveryPriority,
-			RecoveryLastSuccessAt:        cloneTimePtr(source.Exploration.RecoveryLastSuccessAt),
-			RecoveryLastFailureAt:        cloneTimePtr(source.Exploration.RecoveryLastFailureAt),
-		}
+	clone.Exploration = cloneExploration(source.Exploration)
+	clone.PendingWrites = maps.Clone(source.PendingWrites)
+	for id, intent := range clone.PendingWrites {
+		intent.Account = cloneAccountState(intent.Account)
+		intent.Start = cloneExploration(intent.Start)
+		clone.PendingWrites[id] = intent
 	}
-	return clone
+	return &clone
+}
+
+func cloneAccountState(account accountState) accountState {
+	account.CandidateSince = cloneTimePtr(account.CandidateSince)
+	account.LastSeenAt = cloneTimePtr(account.LastSeenAt)
+	account.LastAppliedAt = cloneTimePtr(account.LastAppliedAt)
+	account.LastExploredAt = cloneTimePtr(account.LastExploredAt)
+	account.LastRecoveryFailureAt = cloneTimePtr(account.LastRecoveryFailureAt)
+	account.RecoveryRetryAt = cloneTimePtr(account.RecoveryRetryAt)
+	account.LastReliabilityFailureAt = cloneTimePtr(account.LastReliabilityFailureAt)
+	account.LastReliabilityRollbackAt = cloneTimePtr(account.LastReliabilityRollbackAt)
+	account.ReliabilityHighSince = cloneTimePtr(account.ReliabilityHighSince)
+	return account
+}
+
+func cloneExploration(source *explorationState) *explorationState {
+	if source == nil {
+		return nil
+	}
+	lease := *source
+	lease.StartedAt = cloneTimePtr(source.StartedAt)
+	lease.RecoveryLastSuccessAt = cloneTimePtr(source.RecoveryLastSuccessAt)
+	lease.RecoveryLastFailureAt = cloneTimePtr(source.RecoveryLastFailureAt)
+	return &lease
 }
 
 func cloneTimePtr(value *time.Time) *time.Time {

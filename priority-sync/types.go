@@ -246,9 +246,10 @@ type CostWindowObservation struct {
 }
 
 type PriorityReport struct {
-	GeneratedAt time.Time        `json:"generated_at"`
-	WindowStart time.Time        `json:"window_start"`
-	WindowEnd   time.Time        `json:"window_end"`
-	DryRun      bool             `json:"dry_run"`
-	Accounts    []Recommendation `json:"accounts"`
+	WriteFailureCycles int              `json:"write_failure_cycles,omitempty"`
+	GeneratedAt        time.Time        `json:"generated_at"`
+	WindowStart        time.Time        `json:"window_start"`
+	WindowEnd          time.Time        `json:"window_end"`
+	DryRun             bool             `json:"dry_run"`
+	Accounts           []Recommendation `json:"accounts"`
 }
