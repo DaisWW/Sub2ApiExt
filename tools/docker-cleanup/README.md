@@ -2,7 +2,7 @@
 
 适用于本工程部署后的旧 Sub2API 镜像和 Docker 构建缓存。Docker Desktop 必须已经运行；脚本读取 `C:\ProgramData\Sub2API` 中的配置和备份清单。
 
-`一键部署.bat` 在主服务和全部扩展部署成功后自动执行清理，不需要每周任务。部署会将清理脚本同步到 `C:\ProgramData\Sub2API\maintenance`；清理失败只警告并记入部署日志，不改变部署成功的结果。部署失败时跳过清理。
+`一键部署.bat` 在主服务和全部扩展部署成功后自动清理本项目的旧镜像标签。全局悬空镜像和构建缓存仅在手动指定 `-PruneBuildCache` 时清理，涉及当前 Docker 引擎或构建器中的其他项目，不需要每周任务。部署会将清理脚本同步到 `C:\ProgramData\Sub2API\maintenance`；清理失败只警告并记入部署日志，不改变部署成功的结果。部署失败时跳过清理。
 
 ## 保留策略
 

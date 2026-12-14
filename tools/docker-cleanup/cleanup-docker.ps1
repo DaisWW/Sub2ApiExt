@@ -34,7 +34,7 @@ function Get-Sub2ApiCleanupCandidates {
     )
 
     $repositories = @(
-        'sub2api-ext-rate-sync', 'sub2api-ext-priority-sync', 'sub2api-ext-monitoring',
+        'sub2api-ext-rate-sync', 'sub2api-ext-priority-sync', 'sub2api-ext-monitoring', 'sub2api-ext-account-eval',
         'sub2api-ext-monitoring-build', 'sub2api-ext-monitoring-builder',
         'sub2api-monitor', 'sub2api-monitoring', 'sub2api-monitoring-preview-builder',
         'sub2api-rate-sync', 'sub2api-rate-sync-test', 'sub2api-rate-sync-test-nocache',
@@ -48,18 +48,18 @@ function Get-Sub2ApiCleanupCandidates {
     foreach ($image in $Images) {
         $retainedSince[$image.Id] = [DateTimeOffset]$image.Created
         foreach ($reference in @($image.RepoTags)) {
-            if ($reference -match '^sub2api-ext-(rate-sync|priority-sync|monitoring):rollback-(\d{8}-\d{6}-\d{3})-[0-9a-f]{12}$') {
+            if ($reference -match '^sub2api-ext-(rate-sync|priority-sync|monitoring|account-eval):rollback-(\d{8}-\d{6}-\d{3})-[0-9a-f]{12}$') {
                 $savedAt = [DateTimeOffset]::ParseExact($Matches[2], 'yyyyMMdd-HHmmss-fff',
                     [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)
                 if ($savedAt -gt $retainedSince[$image.Id]) { $retainedSince[$image.Id] = $savedAt }
             }
-            if ($reference -match '^sub2api-(ext-(rate-sync|priority-sync|monitoring)|rate-sync|monitoring):local$' -or
+            if ($reference -match '^sub2api-(ext-(rate-sync|priority-sync|monitoring|account-eval)|rate-sync|monitoring):local$' -or
                 $reference -eq 'sub2api/policy-gateway:local') {
                 $protected[$image.Id] = $true
             }
         }
     }
-    foreach ($repository in @('sub2api-ext-rate-sync', 'sub2api-ext-priority-sync', 'sub2api-ext-monitoring')) {
+    foreach ($repository in @('sub2api-ext-rate-sync', 'sub2api-ext-priority-sync', 'sub2api-ext-monitoring', 'sub2api-ext-account-eval')) {
         $rollbackImages = @($Images | Where-Object {
             -not $protected.ContainsKey($_.Id) -and @($_.RepoTags | Where-Object {
                 $null -ne $_ -and $_.StartsWith("${repository}:") -and ($_ -match '(?i)rollback|:before-')

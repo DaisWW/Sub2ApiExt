@@ -142,12 +142,12 @@ try {
     Invoke-DeploymentChild -ScriptPath $accountEvalPath
 
     try {
-        Write-Host 'Cleaning unused Docker images and build cache...' -ForegroundColor Cyan
+        Write-Host 'Cleaning unused Sub2API images...' -ForegroundColor Cyan
         $maintenanceRoot = Join-Path $env:ProgramData 'Sub2API\maintenance'
         New-Item -ItemType Directory -Path $maintenanceRoot -Force | Out-Null
         $cleanupPath = Join-Path $maintenanceRoot 'cleanup-docker.ps1'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'tools\docker-cleanup\cleanup-docker.ps1') -Destination $cleanupPath -Force
-        Invoke-DeploymentChild -ScriptPath $cleanupPath -Arguments @('-Apply', '-PruneBuildCache')
+        Invoke-DeploymentChild -ScriptPath $cleanupPath -Arguments @('-Apply')
         Write-DeploymentTrace 'Docker cleanup completed successfully.'
     }
     catch {

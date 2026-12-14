@@ -53,3 +53,12 @@ $plan = @(Get-Sub2ApiCleanupCandidates -Images $danglingImages -ProtectedImageId
     -DanglingCutoff ([DateTimeOffset]'2026-09-28T00:00:00Z'))
 Assert-CleanupTest ($plan.Count -eq 1 -and $plan[0].References[0] -eq 'unused-dangling') 'Dangling cleanup must protect configured IDs and keep its own 14-day cutoff during initial cleanup.'
 Write-Host 'PASS: protected dangling images, digest-only images and independent cache retention.'
+
+$evalImages = @(
+    @{ Id = 'current'; Created = $old; RepoTags = @('sub2api-ext-account-eval:local') },
+    @{ Id = 'save-1'; Created = $old; RepoTags = @('sub2api-ext-account-eval:rollback-20260926-120000-000-bbbbbbbbbbbb') },
+    @{ Id = 'save-2'; Created = $old; RepoTags = @('sub2api-ext-account-eval:rollback-20260925-120000-000-aaaaaaaaaaaa') },
+    @{ Id = 'expired'; Created = '2026-09-04T00:00:00Z'; RepoTags = @('sub2api-ext-account-eval:before-old') }
+)
+$plan = @(Get-Sub2ApiCleanupCandidates -Images $evalImages -Cutoff ([DateTimeOffset]'2026-09-28T00:00:00Z'))
+Assert-CleanupTest ($plan.Count -eq 1 -and $plan[0].Id -eq 'expired') 'Account evaluation must keep local and the latest two saved images.'

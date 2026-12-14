@@ -15,7 +15,7 @@ $powerShell = (Get-Process -Id $PID).Path
 try {
     $env:ProgramData = Join-Path $testRoot 'ProgramData'
     $env:SUB2API_CLEANUP_TEST_ROOT = $testRoot
-    foreach ($directory in @('scripts', 'deploy\windows', 'rate-sync', 'priority-sync', 'monitoring', 'tools\docker-cleanup')) {
+    foreach ($directory in @('scripts', 'deploy\windows', 'rate-sync', 'priority-sync', 'monitoring', 'account-eval', 'tools\docker-cleanup')) {
         New-Item -ItemType Directory -Path (Join-Path $testRoot $directory) -Force | Out-Null
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'deploy-all.ps1') -Destination (Join-Path $testRoot 'deploy-all.ps1')
@@ -32,20 +32,21 @@ function Get-Command {
         'rate-sync\deploy.ps1' = 'rate'
         'priority-sync\deploy.ps1' = 'priority'
         'monitoring\deploy.ps1' = 'monitoring'
+        'account-eval\deploy.ps1' = 'account-eval'
         'tools\docker-cleanup\cleanup-docker.ps1' = 'cleanup'
     }
     foreach ($entry in $fakeScripts.GetEnumerator()) {
         @'
 param([switch]$NoPause, [switch]$AutoStart, [switch]$Apply, [switch]$PruneBuildCache)
 $stage = '__STAGE__'
-if ($stage -eq 'cleanup' -and (-not $Apply -or -not $PruneBuildCache)) { exit 8 }
+if ($stage -eq 'cleanup' -and (-not $Apply -or $PruneBuildCache)) { exit 8 }
 Add-Content -LiteralPath (Join-Path $env:SUB2API_CLEANUP_TEST_ROOT 'calls.log') -Value $stage
 if ($env:SUB2API_CLEANUP_TEST_FAIL -eq $stage) { exit 7 }
 '@.Replace('__STAGE__', $entry.Value) | Set-Content -LiteralPath (Join-Path $testRoot $entry.Key) -Encoding UTF8
     }
     foreach ($case in @(
-        @{ Failure = ''; Expected = 'bootstrap,rate,priority,monitoring,cleanup'; ExitCode = 0 },
-        @{ Failure = 'cleanup'; Expected = 'bootstrap,rate,priority,monitoring,cleanup'; ExitCode = 0 },
+        @{ Failure = ''; Expected = 'bootstrap,rate,priority,monitoring,account-eval,cleanup'; ExitCode = 0 },
+        @{ Failure = 'cleanup'; Expected = 'bootstrap,rate,priority,monitoring,account-eval,cleanup'; ExitCode = 0 },
         @{ Failure = 'priority'; Expected = 'bootstrap,rate,priority'; ExitCode = 1 }
     )) {
         $env:SUB2API_CLEANUP_TEST_FAIL = $case.Failure
