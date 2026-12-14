@@ -25,7 +25,7 @@ func (p *Prober) doRequest(client *http.Client, request *http.Request, result mo
 		return result
 	}
 	defer response.Body.Close()
-	_, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxProbeBody+1))
 	applyLatency(&result, start, firstByte)
 	statusCode := response.StatusCode
 	result.StatusCode = &statusCode
@@ -36,6 +36,12 @@ func (p *Prober) doRequest(client *http.Client, request *http.Request, result mo
 		return result
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		if len(body) > maxProbeBody || !validProbeResponse(request.URL.Path, body) {
+			result.Status = model.StatusError
+			result.ErrorClass = "invalid_response"
+			result.Message = "上游未返回有效的模型响应"
+			return result
+		}
 		result.Status = model.StatusOperational
 		return result
 	}
