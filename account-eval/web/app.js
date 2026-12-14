@@ -20,8 +20,24 @@ async function api(path, options = {}) {
   const token = localStorage.getItem('auth_token') || '';
   const response = await fetch(`api/${path}`, { ...options, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...options.headers }, cache: 'no-store' });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { if (response.status === 401 || response.status === 403) { $('#login').hidden = false; $('#workbench').hidden = true; } throw new Error(body.error || `请求失败 (${response.status})`); }
+  if (!response.ok) { if (response.status === 401 || response.status === 403) { $('#login').hidden = false; $('#workbench').hidden = true; } throw Object.assign(new Error(body.error || `请求失败 (${response.status})`), {status: response.status}); }
   return body;
+}
+const pendingOperations = new Map();
+async function submitRun(path, payload) {
+  const body = JSON.stringify(payload);
+  const signature = JSON.stringify([path, body]);
+  const key = pendingOperations.get(signature) || Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, '0')).join('');
+  pendingOperations.set(signature, key);
+  try {
+    const run = await api(path, { method: 'POST', headers: { 'Idempotency-Key': key }, body });
+    if (!run.id) throw new Error('提交结果未知，请用相同参数重试以确认批次');
+    pendingOperations.delete(signature);
+    return run;
+  } catch (error) {
+    if (error.status >= 400 && error.status < 500 && error.status !== 408) pendingOperations.delete(signature);
+    throw error;
+  }
 }
 function guard(fn) { return async (...args) => { try { await fn(...args); } catch (error) { notice(error.message, true); } }; }
 function tab(name) {
@@ -30,7 +46,7 @@ function tab(name) {
   if (name === 'compose' || name === 'history') {
     $(`#${name === 'compose' ? 'live' : 'history'}-detail`).append($('#run-detail'));
     const id = state.selectedRuns[name];
-    (id ? selectRun(id, name).then(refreshRuns) : refreshRuns()).catch((e) => notice(e.message, true));
+    return (id ? selectRun(id, name).then(refreshRuns) : refreshRuns()).catch((e) => notice(e.message, true));
   }
 }
 function testSuite() { return state.suites.find((s) => s.id === state.testSuiteID); }
@@ -180,11 +196,16 @@ function estimate() {
   }
 }
 function isActiveRun(run) { return ['queued', 'running', 'cancelling'].includes(run.status); }
-function refreshRuns() {
+function refreshRuns(poll = false) {
   if (state.deletingRuns) return Promise.resolve();
   if (state.refreshing) return state.refreshing;
   state.refreshing = (async () => {
-    state.runs = await api('runs');
+    if (poll === true) {
+      const latest = await api('runs?active=1');
+      const ids = new Set(latest.map((r) => r.id));
+      const ended = state.runs.some((r) => isActiveRun(r) && !ids.has(r.id));
+      state.runs = ended ? await api('runs') : [...latest, ...state.runs.filter((r) => !isActiveRun(r))];
+    } else state.runs = await api('runs');
     if (state.tab === 'compose' && $('#fp-mode').checked) await refreshFingerprintEnvironment();
     const active = state.runs.filter(isActiveRun); $('#running-count').textContent = active.length ? `(${active.length})` : '';
     for (const view of ['compose', 'history']) {
@@ -197,7 +218,7 @@ function refreshRuns() {
     const view = state.tab, id = state.selectedRuns[view];
     $('#live-empty').hidden = !!state.selectedRuns.compose; $('#history-empty').hidden = !!state.selectedRuns.history;
     if (!id) { $('#run-detail').hidden = true; $('#live-empty').textContent = '选择题组和账户后开始测试，结果会显示在这里。'; $('#history-empty').textContent = '选择一个历史批次查看结果。'; return; }
-    if (state.detail?.run.id !== id || state.detailView !== view) await selectRun(id, view); else await refreshDetail();
+    if (state.detail?.run.id !== id || state.detailView !== view) await selectRun(id, view); else if (poll !== true || isActiveRun(state.detail.run)) await refreshDetail();
   })().finally(() => { state.refreshing = null; });
   return state.refreshing;
 }
@@ -266,8 +287,11 @@ function updateRetryAction() {
   if (!state.detail) return;
   const active = isActiveRun(state.detail.run), failed = state.detail.results.filter((r) => !['queued', 'running', 'completed'].includes(r.status)).length, button = $('#retry-run');
   button.disabled = state.retrying || active || !failed;
+  const round = $('#retry-round');
+  round.hidden = !state.detail.run.settings.fingerprint;
+  round.disabled = button.disabled;
   button.textContent = state.retrying ? '正在创建重试…' : `一键重试失败项（${failed}）`;
-  $('#retry-hint').textContent = active ? '等待本批次结束后，可一键重试失败 / 中断项。' : '重试本批次全部题目的失败 / 中断项，沿用原参数并保留原始结果。';
+  $('#retry-hint').textContent = active ? '等待本批次结束后，可一键重试失败 / 中断项。' : !round.hidden ? '默认只补缺失或无效的样本。整轮重测会重新请求失败轮次的全部样本。' : '重试本批次全部题目的失败 / 中断项，沿用原参数并保留原始结果。';
 }
 async function renderDetail() {
   if (state.detailView !== state.tab || state.selectedRuns[state.tab] !== state.detail.run.id) return;
@@ -313,12 +337,17 @@ function renderFingerprint(box, result, challenges) {
   for (const [i, sample] of (report?.samples || []).entries()) {
     const ch = challenges[i], detail = el('details');
     const status = sample.status === 'queued' ? '未采集' : labels[sample.status] || sample.status;
-    detail.append(el('summary', {}, `样本 ${i+1} · ${status} · ${sample.count} / ${ch.expected_count} 个整数`));
-    detail.append(el('p', {class: 'hint'}, '挑战原文'), el('pre', {}, ch.prompt));
-    if (sample.error) detail.append(el('p', {class: 'error-text'}, sample.error));
+    detail.append(el('summary', {}, `样本 ${i+1} · ${sample.reused ? "沿用上次" : status} · ${sample.count} / ${ch?.expected_count ?? "?"} 个整数 · ${(sample.duration_ms / 1000).toFixed(1)}s`));
+    detail.append(el('p', {class: 'hint'}, '挑战原文'), el('pre', {}, ch?.prompt || '原始挑战缺失'));
+    if (sample.error) detail.append(el('p', {class: 'error-text'}, [sample.failure_stage, sample.error].filter(Boolean).join(' · ')));
     if (sample.text) detail.append(el('p', {class: 'hint'}, '账户回答'), el('pre', {}, sample.text));
     box.append(detail);
   }
+}
+function outputUsage(result) {
+  const tokens = result.output_tokens;
+  if (result.output_known || (!result.fingerprint && tokens > 0)) return `输出 ${tokens} tokens`;
+  return tokens > 0 ? `已知输出 ${tokens} tokens（总量未知）` : '输出用量未知';
 }
 async function renderResults() {
   if (!state.detail) return;
@@ -334,10 +363,10 @@ async function renderResults() {
     const result = { ...summary, ...state.cache.get(summary.id), mark: summary.mark }, account = detail.run.accounts.find((a) => a.id === result.account_id), question = detail.run.suite.questions[q];
     const config = el('div', { class: 'card-config' }); config.append(el('small', { class: 'model-name' }, result.model || detail.run.settings.models[account?.platform] || ''));
     if (['openai', 'openai_compatible'].includes(account?.platform)) { const reasoning = detail.run.settings.reasoning; config.append(el('span', { class: 'reasoning-badge' }, `推理：${reasoning ? `${reasoning}${reasoningLabels[reasoning] ? `（${reasoningLabels[reasoning]}）` : ''}` : '模型默认'}`)); }
-    const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, `输出 ${result.output_tokens || 0} tokens`)); head.append(metrics); card.append(head);
-    if (result.error) card.append(el('div', { class: 'error-text' }, result.error));
+    const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, outputUsage(result))); head.append(metrics); card.append(head);
+    if (result.error) card.append(el('div', { class: 'error-text' }, [result.failure_stage, result.error].filter(Boolean).join(' · ')));
     const content = el('div'); let preview = !!result.html;
-    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); frame.srcdoc = previewPolicy + result.html; content.append(frame); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges[q]); else showContent(); card.append(content);
+    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); frame.srcdoc = previewPolicy + result.html; content.append(frame); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); else showContent(); card.append(content);
     const actions = el('div', { class: 'card-actions' });
     if (result.html) { const toggle = el('button', {}, '预览 / 原文'); toggle.onclick = () => { preview = !preview; showContent(); }; const html = el('button', {}, '下载 HTML'); html.onclick = () => download(`${account?.name}-${question.name}.html`, result.html, 'text/html;charset=utf-8'); actions.append(toggle, html); }
     if (result.answer) { const raw = el('button', {}, '下载原文'); raw.onclick = () => download(`${account?.name}-${question.name}.txt`, result.answer); actions.append(raw); }
@@ -396,8 +425,9 @@ $('#start-run').onclick = guard(async () => {
       payload.name = $('#fp-name').value.trim();
     }
     else payload.suite_id = testSuite().id;
-    const run = await api('runs', { method: 'POST', body: JSON.stringify(payload) });
+    const run = await submitRun('runs', payload);
     localStorage.setItem('account_eval_settings', JSON.stringify(settings));
+    await state.refreshing;
     await selectRun(run.id, 'compose');
     await refreshRuns();
     $('#live-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -410,12 +440,21 @@ $('#delete-selected-runs').onclick = guard(() => confirmRunDeletion(state.runs.f
 $('#delete-run').onclick = guard(() => confirmRunDeletion([state.detail.run]));
 $('#delete-runs-dialog').addEventListener('close', guard(async () => { const ids = pendingDeleteRuns; pendingDeleteRuns = []; if ($('#delete-runs-dialog').returnValue === 'delete') await deleteRuns(ids); }));
 $('#cancel-run').onclick = guard(async () => { await api(`runs/${state.detail.run.id}/cancel`, { method: 'POST' }); await refreshRuns(); });
-$('#retry-run').onclick = guard(async () => {
+async function retryRun(fullRound) {
   if (state.retrying || !state.detail || $('#retry-run').disabled) return;
+  if (fullRound && !confirm('将重新请求失败轮次的所有样本，包括已成功的样本，可能产生额外用量。继续吗？')) return;
   state.retrying = true; updateRetryAction();
-  try { const run = await api(`runs/${state.detail.run.id}/retry`, { method: 'POST' }); tab('compose'); await selectRun(run.id, 'compose'); await refreshRuns(); $('#live-section').scrollIntoView({ behavior: 'smooth', block: 'start' }); notice(`已创建重试批次，仅重试 ${run.total} 个失败 / 中断项`); }
-  finally { state.retrying = false; updateRetryAction(); }
-});
+  try {
+    const run = await submitRun(`runs/${state.detail.run.id}/retry${fullRound ? '?mode=round' : ''}`);
+    await state.refreshing;
+    state.selectedRuns.compose = run.id;
+    await tab('compose');
+    $('#live-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    notice(`已创建${fullRound ? '整轮重测' : '重试'}批次，共 ${run.total} 个失败 / 中断项`);
+  } finally { state.retrying = false; updateRetryAction(); }
+}
+$('#retry-run').onclick = guard(() => retryRun(false));
+$('#retry-round').onclick = guard(() => retryRun(true));
 $('#export-run').onclick = guard(async () => { const detail = state.detail; const results = []; for (const r of detail.results) results.push(await api(`results/${r.id}`)); download(`${detail.run.name}.json`, JSON.stringify({ run: detail.run, results }, null, 2), 'application/json'); });
 for (const id of ['question-filter', 'result-filter']) $(`#${id}`).onchange = guard(async () => { state.resultLimit = 24; await renderResults(); });
 $('#more-results').onclick = guard(async () => { state.resultLimit += 24; await renderResults(); });
@@ -425,4 +464,4 @@ $('#reset-icon').onclick = async () => { state.icon = await (await fetch('icon.s
 $('#install-menu').onclick = guard(async () => { await api('menu', { method: 'POST', body: JSON.stringify({ label: $('#menu-label').value, url: $('#menu-url').value, icon_svg: state.icon }) }); notice('管理员入口已保存，刷新主站侧栏即可看到'); });
 $('#reconnect').onclick = guard(boot);
 boot().catch((error) => notice(error.message, true));
-setInterval(() => { if (!document.hidden && !$('#workbench').hidden && !state.busy) refreshRuns().catch((error) => notice(error.message, true)); }, 2500);
+setInterval(() => { if (!document.hidden && !$('#workbench').hidden && !state.busy && !state.retrying && ['compose', 'history'].includes(state.tab) && state.runs.some(isActiveRun)) refreshRuns(true).catch((error) => notice(error.message, true)); }, 2500);

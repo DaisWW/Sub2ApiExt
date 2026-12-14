@@ -67,35 +67,39 @@ type Settings struct {
 }
 
 type Run struct {
-	Challenges [][]FingerprintChallenge `json:"fingerprint_challenges,omitempty"`
-	ID         string                   `json:"id"`
-	Name       string                   `json:"name"`
-	Suite      Suite                    `json:"suite"`
-	Accounts   []Account                `json:"accounts"`
-	Settings   Settings                 `json:"settings"`
-	Status     string                   `json:"status"`
-	CreatedAt  time.Time                `json:"created_at"`
-	ParentID   string                   `json:"parent_id,omitempty"`
-	Total      int                      `json:"total"`
-	Done       int                      `json:"done"`
+	RetryNumber int                      `json:"retry_number,omitempty"`
+	RetrySuffix string                   `json:"retry_suffix,omitempty"`
+	Challenges  [][]FingerprintChallenge `json:"fingerprint_challenges,omitempty"`
+	ID          string                   `json:"id"`
+	Name        string                   `json:"name"`
+	Suite       Suite                    `json:"suite"`
+	Accounts    []Account                `json:"accounts"`
+	Settings    Settings                 `json:"settings"`
+	Status      string                   `json:"status"`
+	CreatedAt   time.Time                `json:"created_at"`
+	ParentID    string                   `json:"parent_id,omitempty"`
+	Total       int                      `json:"total"`
+	Done        int                      `json:"done"`
 }
 
 type Result struct {
-	Fingerprint *FingerprintResult `json:"fingerprint,omitempty"`
-	ID          int64              `json:"id"`
-	RunID       string             `json:"run_id"`
-	AccountID   int64              `json:"account_id"`
-	Question    int                `json:"question"`
-	Status      string             `json:"status"`
-	Model       string             `json:"model"`
-	Answer      string             `json:"answer,omitempty"`
-	HTML        string             `json:"html,omitempty"`
-	Error       string             `json:"error,omitempty"`
-	DurationMS  int64              `json:"duration_ms"`
-	FirstByteMS int64              `json:"first_byte_ms"`
-	InputTokens int64              `json:"input_tokens"`
-	OutTokens   int64              `json:"output_tokens"`
-	Mark        string             `json:"mark"`
+	FailureStage string             `json:"failure_stage,omitempty"`
+	OutputKnown  bool               `json:"output_known,omitempty"`
+	Fingerprint  *FingerprintResult `json:"fingerprint,omitempty"`
+	ID           int64              `json:"id"`
+	RunID        string             `json:"run_id"`
+	AccountID    int64              `json:"account_id"`
+	Question     int                `json:"question"`
+	Status       string             `json:"status"`
+	Model        string             `json:"model"`
+	Answer       string             `json:"answer,omitempty"`
+	HTML         string             `json:"html,omitempty"`
+	Error        string             `json:"error,omitempty"`
+	DurationMS   int64              `json:"duration_ms"`
+	FirstByteMS  int64              `json:"first_byte_ms"`
+	InputTokens  int64              `json:"input_tokens"`
+	OutTokens    int64              `json:"output_tokens"`
+	Mark         string             `json:"mark"`
 }
 
 func newID() string {

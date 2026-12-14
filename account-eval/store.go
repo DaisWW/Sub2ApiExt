@@ -24,6 +24,7 @@ func openStore(ctx context.Context, path string) (*Store, error) {
 	CREATE TABLE IF NOT EXISTS suites(id TEXT PRIMARY KEY,data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id),account_id INTEGER NOT NULL,question INTEGER NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL DEFAULT '{}',mark TEXT NOT NULL DEFAULT '',UNIQUE(run_id,account_id,question));
+	CREATE TABLE IF NOT EXISTS run_operations(key TEXT PRIMARY KEY,digest TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE);
 	CREATE INDEX IF NOT EXISTS result_run ON results(run_id);
 	UPDATE results SET status='interrupted' WHERE status IN ('queued','running') AND run_id IN (SELECT id FROM runs WHERE status IN ('running','cancelling'));
 	UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');`)
@@ -65,6 +66,10 @@ func (s *Store) saveSuite(ctx context.Context, v Suite) error {
 }
 
 func (s *Store) createRun(ctx context.Context, r Run, cells []Result) error {
+	return s.insertRun(ctx, r, cells, runOperation{})
+}
+
+func (s *Store) insertRun(ctx context.Context, r Run, cells []Result, op runOperation) error {
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -77,8 +82,34 @@ func (s *Store) createRun(ctx context.Context, r Run, cells []Result) error {
 	if _, err = tx.ExecContext(ctx, `INSERT INTO runs(id,status,data) VALUES(?,'queued',?)`, r.ID, string(b)); err != nil {
 		return err
 	}
+	if op.Implicit {
+		_, err = tx.ExecContext(ctx, `DELETE FROM run_operations WHERE key=? AND EXISTS
+			(SELECT 1 FROM runs WHERE id=run_operations.run_id AND status NOT IN ('queued','running','cancelling'))`, op.Key)
+		if err != nil {
+			return err
+		}
+	}
+	if op.Key != "" {
+		res, err := tx.ExecContext(ctx, `INSERT INTO run_operations(key,digest,run_id) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING`, op.Key, op.Digest, r.ID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return errOperationExists
+		}
+	}
 	for _, c := range cells {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO results(run_id,account_id,question,status) VALUES(?,?,?,'queued')`, r.ID, c.AccountID, c.Question); err != nil {
+		data := "{}"
+		if c.Fingerprint != nil {
+			raw, err := json.Marshal(c)
+			if err != nil {
+				return err
+			}
+			data = string(raw)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO results(run_id,account_id,question,status,data) VALUES(?,?,?,'queued',?)`, r.ID, c.AccountID, c.Question, data); err != nil {
 			return err
 		}
 	}
@@ -86,7 +117,15 @@ func (s *Store) createRun(ctx context.Context, r Run, cells []Result) error {
 }
 
 func (s *Store) runs(ctx context.Context) ([]Run, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id GROUP BY r.id ORDER BY r.seq DESC`)
+	return s.listRuns(ctx, false)
+}
+
+func (s *Store) listRuns(ctx context.Context, activeOnly bool) ([]Run, error) {
+	filter := ""
+	if activeOnly {
+		filter = " WHERE r.status IN ('queued','running','cancelling')"
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id`+filter+` GROUP BY r.id ORDER BY r.seq DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +194,19 @@ func (s *Store) results(ctx context.Context, id string, full bool) ([]Result, er
 	if full {
 		projection = "data"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,question,status,`+projection+`,mark FROM results WHERE run_id=? ORDER BY account_id,question`, id)
+	return s.readResults(ctx, id, projection, "")
+}
+
+func (s *Store) retryResults(ctx context.Context, id string, reuseSamples bool) ([]Result, error) {
+	projection := "'{}'"
+	if reuseSamples {
+		projection = "json_object('fingerprint',json_object('samples',json_extract(data,'$.fingerprint.samples')))"
+	}
+	return s.readResults(ctx, id, projection, " AND status <> 'completed'")
+}
+
+func (s *Store) readResults(ctx context.Context, id, projection, filter string) ([]Result, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,account_id,question,status,`+projection+`,mark FROM results WHERE run_id=?`+filter+` ORDER BY account_id,question`, id)
 	if err != nil {
 		return nil, err
 	}

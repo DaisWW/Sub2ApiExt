@@ -307,7 +307,7 @@ func (e *Evaluator) upstreamClient(ctx context.Context, target, proxyRaw string)
 }
 
 func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Settings, q Question) Result {
-	r := Result{Status: "failed"}
+	r := Result{Status: "failed", FailureStage: "构造请求"}
 	start := time.Now()
 	req, model, protocol, err := buildRequest(ctx, a, s, q.Prompt)
 	r.Model = model
@@ -315,6 +315,7 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 		r.Error = err.Error()
 		return r
 	}
+	r.FailureStage = "准备连接"
 	client, err := e.upstreamClient(ctx, req.URL.String(), a.ProxyURL)
 	if err != nil {
 		r.Error = err.Error()
@@ -323,6 +324,7 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 	if client != e.direct {
 		defer client.CloseIdleConnections()
 	}
+	r.FailureStage = "连接或等待首字节"
 	resp, err := client.Do(req)
 	if err != nil {
 		r.Error = "上游连接失败：" + upstreamErrorReason(err)
@@ -335,6 +337,7 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 	defer resp.Body.Close()
 	r.FirstByteMS = time.Since(start).Milliseconds()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		r.FailureStage = "上游响应"
 		r.Error = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
@@ -348,6 +351,11 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 		return r
 	}
 	readUpstreamAnswer(resp, protocol, &r)
+	if r.Status == "completed" {
+		r.FailureStage = ""
+	} else {
+		r.FailureStage = "读取或解析回答"
+	}
 	if ctx.Err() != nil && r.Status != "completed" {
 		r.Status = "incomplete"
 		r.Error = requestContextError(ctx, s.Timeout)

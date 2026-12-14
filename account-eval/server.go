@@ -82,7 +82,7 @@ func (s *Server) handler() http.Handler {
 		jsonReply(w, 200, map[string]bool{"ok": true})
 	})
 	api.HandleFunc("GET /api/runs", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.store.runs(r.Context())
+		v, err := s.store.listRuns(r.Context(), r.URL.Query().Get("active") == "1")
 		if err != nil {
 			bad(w, 500, "无法读取任务")
 			return
@@ -216,6 +216,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
+	op, ok := s.runOperation(w, r, req)
+	if !ok {
+		return
+	}
 	var suite Suite
 	var challenges [][]FingerprintChallenge
 	if f := req.Settings.Fingerprint; f != nil {
@@ -291,12 +295,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	run.Total = len(cells)
-	if err := s.store.createRun(r.Context(), run, cells); err != nil {
-		bad(w, 500, "创建任务失败")
-		return
-	}
-	s.engine.notify()
-	jsonReply(w, 201, run)
+	s.queueRun(w, r, op, run, cells)
 }
 
 func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +350,15 @@ func (s *Server) deleteRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
+	mode := r.URL.Query().Get("mode")
+	if mode != "" && mode != "round" {
+		bad(w, 400, "无效的重试模式")
+		return
+	}
+	op, ok := s.runOperation(w, r, []string{"retry", r.PathValue("id"), mode})
+	if !ok {
+		return
+	}
 	old, err := s.store.run(r.Context(), r.PathValue("id"))
 	if err != nil {
 		bad(w, 404, "任务不存在")
@@ -360,7 +368,12 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 		bad(w, 409, "请等待任务结束后重试")
 		return
 	}
-	results, err := s.store.results(r.Context(), old.ID, false)
+	fullRound := mode == "round"
+	if fullRound && old.Settings.Fingerprint == nil {
+		bad(w, 400, "只有指纹识别支持整轮重测")
+		return
+	}
+	results, err := s.store.retryResults(r.Context(), old.ID, old.Settings.Fingerprint != nil && !fullRound)
 	if err != nil {
 		bad(w, 500, "无法读取失败记录")
 		return
@@ -368,10 +381,18 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 	cells := []Result{}
 	ids := map[int64]bool{}
 	for _, c := range results {
-		if c.Status != "completed" {
-			cells = append(cells, Result{AccountID: c.AccountID, Question: c.Question})
-			ids[c.AccountID] = true
+		cell := Result{AccountID: c.AccountID, Question: c.Question}
+		if old.Settings.Fingerprint != nil {
+			if c.Question < 0 || c.Question >= len(old.Challenges) || len(old.Challenges[c.Question]) != old.Settings.Fingerprint.Count {
+				bad(w, 409, "原批次缺少完整挑战，请新建测评")
+				return
+			}
+			if !fullRound {
+				cell.Fingerprint = reusableSamples(c.Fingerprint, old.Challenges[c.Question])
+			}
 		}
+		cells = append(cells, cell)
+		ids[c.AccountID] = true
 	}
 	if len(cells) == 0 {
 		bad(w, 400, "没有需要重试的项目")
@@ -381,7 +402,13 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 	old.ID = newID()
 	old.Status = "queued"
 	old.CreatedAt = time.Now().UTC()
-	old.Name += " · 重试"
+	old.RetryNumber++
+	old.Name = strings.TrimSuffix(old.Name, old.RetrySuffix)
+	old.RetrySuffix = " · 重试 " + strconv.Itoa(old.RetryNumber)
+	if fullRound {
+		old.RetrySuffix = " · 整轮重测 " + strconv.Itoa(old.RetryNumber)
+	}
+	old.Name += old.RetrySuffix
 	old.Total = len(cells)
 	old.Done = 0
 	accounts := []Account{}
@@ -391,12 +418,7 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	old.Accounts = accounts
-	if err := s.store.createRun(r.Context(), old, cells); err != nil {
-		bad(w, 500, "创建重试任务失败")
-		return
-	}
-	s.engine.notify()
-	jsonReply(w, 201, old)
+	s.queueRun(w, r, op, old, cells)
 }
 
 func (s *Server) mark(w http.ResponseWriter, r *http.Request) {

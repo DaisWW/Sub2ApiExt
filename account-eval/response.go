@@ -252,6 +252,7 @@ func readJSON(v map[string]any, protocol string, r *Result) {
 		u := obj(v["usageMetadata"])
 		r.InputTokens = number(u["promptTokenCount"])
 		r.OutTokens = number(u["candidatesTokenCount"])
+		_, r.OutputKnown = u["candidatesTokenCount"].(float64)
 	}
 }
 
@@ -263,14 +264,16 @@ func usage(u map[string]any, r *Result) {
 	if v, ok := u["input_tokens"]; ok {
 		r.InputTokens = number(v)
 	}
-	if v, ok := u["output_tokens"]; ok {
-		r.OutTokens = number(v)
+	if v, ok := u["output_tokens"].(float64); ok {
+		r.OutputKnown = true
+		r.OutTokens = int64(v)
 	}
 	if v, ok := u["prompt_tokens"]; ok {
 		r.InputTokens = number(v)
 	}
-	if v, ok := u["completion_tokens"]; ok {
-		r.OutTokens = number(v)
+	if v, ok := u["completion_tokens"].(float64); ok {
+		r.OutputKnown = true
+		r.OutTokens = int64(v)
 	}
 }
 func responseText(v map[string]any) string {

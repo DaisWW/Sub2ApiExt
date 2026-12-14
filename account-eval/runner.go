@@ -129,7 +129,7 @@ func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q 
 	defer cancel()
 	a, err := e.load(requestCtx, accountID)
 	if err != nil {
-		return Result{Status: "failed", Error: "无法读取账户凭据"}
+		return Result{Status: "failed", FailureStage: "读取账户", Error: "无法读取账户凭据"}
 	}
 	if e.evaluate != nil {
 		return e.evaluate(requestCtx, a, s, q)
@@ -144,7 +144,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		initCancel()
 		return err
 	}
-	cells, err := e.store.results(initCtx, id, false)
+	cells, err := e.store.results(initCtx, id, r.Settings.Fingerprint != nil && r.ParentID != "")
 	initCancel()
 	if err != nil {
 		return err
@@ -207,7 +207,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					var out Result
 					switch {
 					case prepareErr != nil:
-						out = Result{Status: "failed", Error: prepareErr.Error()}
+						out = Result{Status: "failed", FailureStage: "准备参考库", Error: prepareErr.Error(), Fingerprint: cell.Fingerprint}
 					case detector != nil:
 						out, err = worker.fingerprintRound(workerCtx, detector, cell, r.Settings, r.Challenges[cell.Question])
 						if err != nil {
