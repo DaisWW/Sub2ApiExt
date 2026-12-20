@@ -51,7 +51,8 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 30s
+      # Account health is recorded only after the first round of upstream checks.
+      start_period: 3m
 
 volumes:
   rate_sync_data:

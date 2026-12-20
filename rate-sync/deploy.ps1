@@ -75,7 +75,7 @@ Grant-ExtensionRuntimeAccess -Path $runtimeRoot -SensitiveFiles @(
 
 Start-ExtensionCompose -RuntimeRoot $runtimeRoot
 Wait-ExtensionContainer -Name 'sub2api-rate-sync'
-Wait-ExtensionContainer -Name 'sub2api-rate-sync-account'
+Wait-ExtensionContainer -Name 'sub2api-rate-sync-account' -TimeoutSeconds 300
 
 Write-Host ''
 Write-Host 'Rate sync deployment completed.' -ForegroundColor Green
