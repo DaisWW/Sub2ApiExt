@@ -5,22 +5,34 @@ import vm from 'node:vm';
 
 const shared = readFileSync(new URL('./web/shared.js', import.meta.url), 'utf8');
 const records = readFileSync(new URL('./web/records.js', import.meta.url), 'utf8');
+const user = (UID) => ({ UID, Username: '用户' + UID, Count: 3, Latest: 1000 });
+const record = (ID, Thread = 'a', Preview = '提问' + ID) => ({ ID, Thread, Preview, Started: ID + 1000, Outcome: 'success', Duration: 1 });
+const text = (node) => [node.textContent || '', ...node.children.map(text)].join(' ');
 
 function recordPage(api) {
   const nodes = new Map(), listeners = new Map();
+  const element = (tag = '') => ({
+    tag, children: [], attributes: {}, dataset: {}, hidden: true,
+    classList: { toggle() {} }, addEventListener() {}, scrollIntoView() {},
+    replaceChildren(...items) { this.children = items; },
+    append(...items) { this.children.push(...items); },
+    removeAttribute(name) { delete this.attributes[name]; },
+    setAttribute(name, value) { this.attributes[name] = value; },
+    querySelectorAll() { return this.children.filter((child) => child.attributes['data-thread'] !== undefined); },
+  });
   const $ = (id) => {
-    if (!nodes.has(id)) nodes.set(id, { hidden: true, replaceChildren() {}, append() {} });
+    if (!nodes.has(id)) nodes.set(id, element());
     return nodes.get(id);
   };
   const document = {
-    documentElement: { classList: { toggle() {} } }, querySelector: $, createElement: () => ({ setAttribute() {} }),
+    documentElement: element(), querySelector: $, createElement: element,
     addEventListener: (name, fn) => listeners.set(name, fn),
     dispatchEvent: (event) => listeners.get(event.type)(),
   };
   const context = vm.createContext({
     document, window: {}, Event, localStorage: { getItem() {} }, setTimeout() {}, clearTimeout() {},
-    fetch: async (url) => {
-      const data = await api(url.slice('api/'.length));
+    fetch: async (url, options) => {
+      const data = await api(url.slice('api/'.length), options.body ? JSON.parse(options.body) : undefined);
       const status = data.status || 200;
       return { status, ok: status === 200, json: async () => data };
     },
@@ -44,43 +56,122 @@ test('records load independently and require administrator access before searchi
   }
 });
 
-test('fold only adjacent turns and preserve chronology across concurrent requests', () => {
-  const context = recordPage();
-  const items = ['a', 'b', 'a', 'a', '', ''].map((Turn, i) => ({ Turn, Kind: i === 5 ? 'continuation' : 'user', i }));
-  const groups = context.groupRequests(items, 'thread');
-  assert.deepEqual(Array.from(groups, g => g.length), [1, 1, 2, 2]);
-  assert.deepEqual(Array.from(groups.flat()), items);
-  assert.equal(context.groupRequests(items, '').length, items.length);
+test('ArrowUp from the search field selects the last user option', async () => {
+  const page = recordPage(() => [user(1), user(2), user(3)]);
+  await page.searchRecordUsers('');
+  await page.$('#record-user-search').onkeydown({ key: 'ArrowUp', preventDefault() {} });
+  assert.equal(page.$('#record-user-search').attributes['aria-activedescendant'], 'record-user-option-2');
 });
 
-test('a delayed refresh cannot display records after access is revoked', async () => {
+test('the default user timeline keeps interleaved conversations in chronological order', async () => {
+  const calls = [];
+  const page = recordPage((path, query) => {
+    calls.push(query);
+    if (path === 'records') return { days: 7, enabled: true };
+    if (query.View === 'users') return [user(1)];
+    if (query.View === 'conversations') return [];
+    return [record(1, 'a'), record(2, 'b'), record(3, 'a')];
+  });
+  await page.start();
+  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  assert.deepEqual(events.map((node) => node.attributes['data-id']), [1, 2, 3]);
+  assert.match(text(page.$('#record-title')), /用户1 #1.*全部对话/);
+  assert.equal(calls.at(-1).Thread, undefined);
+});
+
+test('a delayed settings refresh cannot restore access after it is revoked', async () => {
   let finish;
   const calls = [];
-  const context = recordPage((path) => {
+  const page = recordPage((path) => {
     calls.push(path);
     if (calls.length === 1) return new Promise((resolve) => { finish = resolve; });
     return { status: 403 };
   });
-  const refresh = context.openRecords();
-  await context.$('#record-refresh').onclick();
+  const refresh = page.openRecords();
+  await page.$('#record-refresh').onclick();
   finish({ days: 7, enabled: true });
   await refresh;
   assert.deepEqual(calls, ['records', 'records']);
-  assert.equal(context.$('#workbench').hidden, true);
-  assert.equal(context.$('#login').hidden, false);
+  assert.equal(page.$('#workbench').hidden, true);
+  assert.equal(page.$('#login').hidden, false);
 });
 
-test('an early filter keeps its results and still receives the settings', async () => {
+test('switching users discards delayed conversations and timeline responses', async () => {
+  const pending = [];
+  const page = recordPage((path, query) => {
+    if (query.UID === 1) return new Promise((resolve) => pending.push(() => resolve(query.View ? [{ Thread: 'a', First: 1, Latest: 2 }] : [record(1)])));
+    if (query.View === 'conversations') return [];
+    return [record(2, 'b', '第二个用户')];
+  });
+  const old = page.selectRecordUser(user(1));
+  await page.selectRecordUser(user(2));
+  for (const finish of pending) finish();
+  await old;
+  assert.match(text(page.$('#record-title')), /用户2 #2/);
+  assert.match(text(page.$('#record-detail')), /第二个用户/);
+  assert.doesNotMatch(text(page.$('#record-detail')), /提问1/);
+  assert.equal(page.$('#record-list').children.length, 1);
+});
+
+test('user search responses cannot overwrite a newer search or chosen user', async () => {
+  let finish;
+  const page = recordPage((path, query) => {
+    if (query.User === 'first') return new Promise((resolve) => { finish = resolve; });
+    if (query.View === 'users') return [user(2)];
+    return [];
+  });
+  const old = page.searchRecordUsers('first');
+  await page.searchRecordUsers('second');
+  await page.selectRecordUser(user(2));
+  finish([user(1)]);
+  await old;
+  assert.equal(page.$('#record-user-search').value, '用户2 #2');
+  assert.equal(page.$('#record-user-options').hidden, true);
+  assert.doesNotMatch(text(page.$('#record-user-options')), /用户1/);
+});
+
+test('timeline paging uses the final visible cursor and keeps only one page in the DOM', async () => {
+  const queries = [];
+  const page = recordPage((path, query) => {
+    if (query.View) return [];
+    queries.push(query);
+    return query.After ? [record(101), record(102)] : Array.from({ length: 101 }, (_, i) => record(i + 1));
+  });
+  await page.selectRecordUser(user(1));
+  assert.equal(page.$('#record-detail').children.filter((node) => node.tag === 'article').length, 100);
+  await page.showTimeline(1);
+  assert.deepEqual(queries[1].After, { Started: 1100, ID: 100 });
+  assert.equal(page.$('#record-detail').children.filter((node) => node.tag === 'article').length, 2);
+  await page.showTimeline(0);
+  assert.equal(queries[2].After, null);
+});
+
+test('an unassigned thread is distinct from the complete user timeline', async () => {
+  const queries = [];
+  const page = recordPage((path, query) => { queries.push(query); return []; });
+  await page.selectRecordUser(user(1));
+  await page.selectConversation({ Thread: '' });
+  assert.equal(queries.at(-1).Thread, '');
+  await page.selectConversation(null);
+  assert.equal(queries.at(-1).Thread, undefined);
+});
+
+test('an early user selection keeps its timeline while settings finish loading', async () => {
   let finish, searches = 0;
-  const context = recordPage((path) => {
+  const page = recordPage((path) => {
     if (path === 'records') return new Promise((resolve) => { finish = resolve; });
     searches++;
     return [];
   });
-  const refresh = context.openRecords();
-  await context.searchRecords(0);
+  const refresh = page.openRecords();
+  await page.selectRecordUser(user(1));
   finish({ days: 11, enabled: true });
   await refresh;
-  assert.equal(context.$('#record-days').value, 11);
-  assert.equal(searches, 1);
+  assert.equal(page.$('#record-days').value, 11);
+  assert.equal(searches, 2);
+});
+
+test('the records page has no content, model or outcome filters', () => {
+  const html = readFileSync(new URL('./web/records.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /name="(?:Keyword|Model|Outcome)"/);
 });

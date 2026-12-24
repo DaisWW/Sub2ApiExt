@@ -49,16 +49,36 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 		t.Fatal("unsafe initial settings")
 	}
 	seedConversations(t, s)
-	groups, err := s.conversations(ctx, recordFilter{User: "林", Keyword: "缓存", Outcome: "failed"})
-	if err != nil || len(groups) != 1 || groups[0].Count != 1 || groups[0].Failures != 1 {
-		t.Fatalf("groups: %+v %v", groups, err)
+	users, err := s.users(ctx, "林")
+	if err != nil || len(users) != 1 || users[0].UID != 1 || users[0].Count != 5 {
+		t.Fatalf("users: %+v %v", users, err)
 	}
-	if groups[0].Preview != "先只改缓存，别动数据库" {
-		t.Errorf("search returned unrelated preview %q", groups[0].Preview)
+	byID, err := s.users(ctx, "#1")
+	if err != nil || len(byID) != 1 || byID[0].UID != 1 {
+		t.Fatalf("user ID search: %+v %v", byID, err)
 	}
-	items, err := s.timeline(ctx, groups[0].UID, groups[0].Thread, 0)
-	if err != nil || len(items) != 4 || items[0].Preview != "再测一下冷启动" || items[2].Kind != "continuation" {
-		t.Fatalf("thread isolation: %+v %v", items, err)
+	items, err := s.timeline(ctx, 1, nil, recordFilter{}, nil)
+	if err != nil || len(items) != 5 || items[0].Preview != "帮我看一下登录为什么慢" || items[1].Thread != strings.Repeat("b", 32) || items[4].Preview != "再测一下冷启动" {
+		t.Fatalf("user chronology: %+v %v", items, err)
+	}
+	thread := strings.Repeat("a", 32)
+	filtered, err := s.timeline(ctx, 1, &thread, recordFilter{}, nil)
+	if err != nil || len(filtered) != 4 || filtered[1].Kind != "continuation" {
+		t.Fatalf("thread isolation: %+v %v", filtered, err)
+	}
+	since := items[4].Started
+	filtered, err = s.timeline(ctx, 1, nil, recordFilter{Since: since}, nil)
+	if err != nil || len(filtered) != 1 || filtered[0].Preview != "再测一下冷启动" {
+		t.Fatalf("timeline date range: %+v %v", filtered, err)
+	}
+	conversations, err := s.conversations(ctx, 1, recordFilter{}, 0)
+	if err != nil || len(conversations) != 2 || conversations[0].Thread != thread || conversations[0].Count != 4 ||
+		conversations[0].First != items[0].Started || conversations[0].Latest != items[4].Started || conversations[0].Failures != 1 {
+		t.Fatalf("conversation summary: %+v %v", conversations, err)
+	}
+	missing, err := s.users(ctx, "missing")
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("missing user: %+v %v", missing, err)
 	}
 	if err = s.configure(ctx, true, 0); err == nil {
 		t.Fatal("invalid retention accepted")
@@ -75,14 +95,14 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	if _, err = s.db.ExecContext(ctx, "UPDATE requests SET started=? WHERE uid=2", time.Now().Add(-49*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if groups, err = s.conversations(ctx, recordFilter{}); err != nil || len(groups) != 2 {
-		t.Fatalf("expired visible: %+v %v", groups, err)
+	if users, err = s.users(ctx, ""); err != nil || len(users) != 1 {
+		t.Fatalf("expired visible: %+v %v", users, err)
 	}
 	if err = s.configure(ctx, false, 7); err != nil {
 		t.Fatal(err)
 	}
-	if groups, err = s.conversations(ctx, recordFilter{}); err != nil || len(groups) != 2 {
-		t.Errorf("extending retention recovered expired inputs: %+v %v", groups, err)
+	if users, err = s.users(ctx, ""); err != nil || len(users) != 1 {
+		t.Errorf("extending retention recovered expired inputs: %+v %v", users, err)
 	}
 	if err = s.purge(ctx); err != nil {
 		t.Fatal(err)
@@ -100,6 +120,68 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	}
 	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&n); err != nil || n != 5 {
 		t.Fatalf("queued input survived toggle: %d %v", n, err)
+	}
+}
+
+func TestRecordTimelineCursorAndUnknownThread(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := openRecords(ctx, dir+"/r.db", dir+"/r.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	now := time.Now().UnixMilli()
+	const insert = `INSERT INTO requests VALUES(NULL,?,NULL,7,'同名',2,'工作',?,'','user',?,'gpt','渠道',2,0,'success',200,1)`
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := 0; i < 203; i++ {
+		thread := ""
+		if i < 202 {
+			thread = strings.Repeat(string(rune('a'+i%2)), 32)
+		}
+		if _, err := tx.ExecContext(ctx, insert, now, thread, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var after *recordCursor
+	seen := map[int64]bool{}
+	for page := 0; page < 3; page++ {
+		items, err := s.timeline(ctx, 7, nil, recordFilter{}, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := min(100, len(items))
+		for _, item := range items[:n] {
+			if seen[item.ID] || after != nil && (item.Started < after.Started || item.Started == after.Started && item.ID <= after.ID) {
+				t.Fatalf("duplicate or unordered cursor: %+v", item)
+			}
+			seen[item.ID] = true
+			after = &recordCursor{Started: item.Started, ID: item.ID}
+		}
+		if page == 0 {
+			if _, err := s.db.ExecContext(ctx, insert, now, strings.Repeat("a", 32), "arrived while paging"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(seen) != 204 {
+		t.Fatalf("paging lost requests: %d", len(seen))
+	}
+	thread := ""
+	items, err := s.timeline(ctx, 7, &thread, recordFilter{}, nil)
+	if err != nil || len(items) != 1 || items[0].Preview != "202" {
+		t.Fatalf("empty thread must stay separate from all threads: %+v %v", items, err)
+	}
+	items, err = s.timeline(ctx, 8, nil, recordFilter{}, nil)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("user isolation: %+v %v", items, err)
 	}
 }
 
@@ -126,21 +208,26 @@ func TestRecordAdmin(t *testing.T) {
 	}{
 		{"GET", "", "user-test", "", 403},
 		{"PUT", "", "user-test", `{"enabled":true,"days":5}`, 403},
-		{"POST", "/search", "user-test", "{}", 403},
+		{"POST", "/search", "user-test", `{"View":"users"}`, 403},
 		{"PUT", "", "admin-test", `{"days":5}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":true,"days":0}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":true,"days":91}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":false,"days":12}`, 200},
 		{"POST", "/search", "admin-test", `{"Thread":"bad","UID":1}`, 400},
-		{"POST", "/search", "admin-test", `{"User":"#1","Keyword":"缓存"}`, 200},
-		{"POST", "/search", "admin-test", "{}", 200},
+		{"POST", "/search", "admin-test", `{"View":"users","User":"#1"}`, 200},
+		{"POST", "/search", "admin-test", `{"UID":1}`, 200},
+		{"POST", "/search", "admin-test", `{"UID":-1}`, 400},
+		{"POST", "/search", "admin-test", `{"UID":1,"Since":20,"Until":10}`, 400},
+		{"POST", "/search", "admin-test", `{"UID":1,"After":{"Started":1,"ID":0}}`, 400},
+		{"POST", "/search", "admin-test", `{"View":"users","Keyword":"unused"}`, 400},
+		{"POST", "/search", "admin-test", "{}", 400},
 	} {
 		r := httptest.NewRequest(tc.method, "/account-eval/api/records"+tc.path, strings.NewReader(tc.body))
 		r.Header.Set("Authorization", "Bearer "+tc.who)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "林一") != (tc.want == 200 && tc.method == "POST") {
+		if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" || strings.Contains(w.Body.String(), "林一") != (tc.want == 200 && strings.Contains(tc.body, "users")) {
 			t.Fatalf("%s %d %s", tc.path, w.Code, w.Body)
 		}
 	}
@@ -207,13 +294,13 @@ func TestRequestOwnerJoin(t *testing.T) {
 		}
 	}
 	// Publish the fifth request only after the initial correlation pass.
-	var groups []conversation
+	var users []recordUser
 	for i := 0; i < 80; i++ {
-		groups, err = s.conversations(ctx, recordFilter{})
+		users, err = s.users(ctx, "")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(groups) >= 2 {
+		if len(users) >= 2 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -221,25 +308,25 @@ func TestRequestOwnerJoin(t *testing.T) {
 	if _, err = pg.ExecContext(ctx, `INSERT INTO usage_logs VALUES('client:00000000-0000-0000-0000-000000000005',1,3,5,'gpt',20,3,0.1,now())`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 60 && len(groups) < 3; i++ {
+	for i := 0; i < 60 && len(users) < 3; i++ {
 		time.Sleep(100 * time.Millisecond)
-		if groups, err = s.conversations(ctx, recordFilter{}); err != nil {
+		if users, err = s.users(ctx, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(groups) != 3 {
-		t.Fatalf("join: %+v, lost=%d", groups, s.lost.Load())
+	if len(users) != 3 {
+		t.Fatalf("join: %+v, lost=%d", users, s.lost.Load())
 	}
-	for _, g := range groups {
+	for _, user := range users {
 		want := int64(1)
-		if g.UID == 1 {
+		if user.UID == 1 {
 			want = 2
 		}
-		if g.Count != want || (g.UID == 0 && (g.Preview != "" || g.Thread != "")) || (g.UID > 0 && g.Preview != "synthetic") {
-			t.Fatalf("unsafe grouping: %+v", g)
+		if user.Count != want || user.UID == 0 && user.Username != "" || user.UID > 0 && user.Username != "A" && user.Username != "B" {
+			t.Fatalf("unsafe grouping: %+v", user)
 		}
-		items, err := s.timeline(ctx, g.UID, g.Thread, 0)
-		if err != nil || int64(len(items)) != want || g.UID == 1 && (items[0].Tokens != 23 || items[0].Model != "gpt") || g.UID == 2 && items[0].KeyName != "two" {
+		items, err := s.timeline(ctx, user.UID, nil, recordFilter{}, nil)
+		if err != nil || int64(len(items)) != want || user.UID == 1 && (items[0].Tokens != 23 || items[0].Model != "gpt") || user.UID == 2 && items[0].KeyName != "two" {
 			t.Fatalf("lookup: %+v %v", items, err)
 		}
 	}

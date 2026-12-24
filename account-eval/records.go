@@ -65,7 +65,8 @@ func openRecords(ctx context.Context, path, socket string, pg *sql.DB) (*request
  model TEXT NOT NULL,account TEXT NOT NULL,tokens INTEGER NOT NULL,cost REAL NOT NULL,
  outcome TEXT NOT NULL,status INTEGER NOT NULL,duration INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS requests_date ON requests(started);
- CREATE INDEX IF NOT EXISTS requests_thread ON requests(uid,thread,started);`)
+ CREATE INDEX IF NOT EXISTS requests_thread ON requests(uid,thread,started);
+ CREATE INDEX IF NOT EXISTS requests_user_time ON requests(uid,started,id);`)
 	if err != nil {
 		db.Close()
 		return nil, err

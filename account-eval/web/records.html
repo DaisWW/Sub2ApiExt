@@ -16,15 +16,19 @@
     </div>
     <p class="hint">请先告知使用者。每次最多保留 200 字，识别到凭据时隐藏整条输入。关闭后停止采集，已有记录按保留期自动清理。仅管理员可查看。</p>
   </form>
-  <form class="panel" id="record-filters" autocomplete="off">
-    <label>用户<input name="User" placeholder="名称或 ID"></label><label>输入内容<input name="Keyword" placeholder="搜索提问" maxlength="200"></label>
-    <label>模型<input name="Model" placeholder="全部模型"></label><label>结果<select name="Outcome"><option value="">全部结果</option><option value="success">成功</option><option value="failed">失败</option><option value="interrupted">中断</option><option value="unknown">未知</option></select></label>
-    <label>开始日期<input name="from" type="date"></label><label>结束日期<input name="to" type="date"></label>
-    <div class="row"><button class="primary">筛选</button><button type="reset">重置</button></div>
-  </form>
+  <div class="panel record-toolbar">
+    <div class="record-user-picker">
+      <label for="record-user-search">用户</label>
+      <div class="record-user-input"><input id="record-user-search" type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" aria-controls="record-user-options" placeholder="搜索用户名或用户 ID" maxlength="80"><button id="record-user-toggle" aria-label="展开用户列表">⌄</button></div>
+      <div id="record-user-options" role="listbox" aria-label="选择用户" hidden></div>
+    </div>
+    <details class="record-dates"><summary>时间范围</summary><form id="record-filters" class="row">
+      <label>开始日期<input name="from" type="date"></label><label>结束日期<input name="to" type="date"></label><button class="primary">应用</button><button type="reset">全部时间</button>
+    </form></details>
+  </div>
   <div class="record-columns">
-    <aside class="panel"><div class="heading"><h2>用户与对话</h2><small>最近活跃优先</small></div><div id="record-list"></div><div id="record-pages" class="row"></div></aside>
-    <div class="panel"><div id="record-title" class="heading"></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></div>
+    <aside class="panel"><div class="heading"><h2>对话框</h2><small>最近活跃优先</small></div><button id="record-all" class="record-item" aria-pressed="true">全部对话 · 用户时间线</button><div id="record-list"></div><div id="record-pages" class="row"></div></aside>
+    <section class="panel"><div id="record-title" class="heading"><h2>请选择用户</h2></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></section>
   </div>
 </div>
 </main>

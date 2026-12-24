@@ -3,15 +3,21 @@
 const recordLabels = { success: '成功', failed: '失败', interrupted: '中断', unknown: '未知' };
 const recordKinds = { continuation: '自动续跑', redacted: '已隐藏敏感输入', skipped: '未提取摘要', unassigned: '用户未确认，已隐藏输入' };
 const recordDate = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format;
-const recordUser = (c) => c.UID ? (c.Username || '用户') + ' #' + c.UID : '未识别用户';
-const recordThread = (c) => c.Thread ? '对话 ' + c.Thread.slice(0, 8) : '未归类请求';
-let recordConfig, recordQuery = {}, recordVersion = 0;
-let settingsVersion = 0;
+const recordUser = (user) => user.UID ? (user.Username || '用户') + ' #' + user.UID : '未识别用户';
+const recordThread = (thread) => thread ? '对话 ' + thread.slice(0, 8) : '未归类请求';
 const recordPost = (data) => api('records/search', { method: 'POST', body: JSON.stringify(data) });
+let recordConfig, recordQuery = {}, selectedRecordUser, selectedConversation = null;
+let settingsVersion = 0, userSearchVersion = 0, listVersion = 0, timelineVersion = 0;
+let userSearchTimer, userOptions = [], activeUserOption = -1, timelineCursors = [null];
 
 async function openRecords() {
-  const listVersion = recordVersion;
-  if (await loadRecordSettings() && listVersion === recordVersion) await searchRecords(0);
+  const version = timelineVersion;
+  if (!await loadRecordSettings() || version !== timelineVersion) return;
+  const users = await searchRecordUsers('', false);
+  if (!users || version !== timelineVersion) return;
+  const user = selectedRecordUser || users[0];
+  if (user) await selectRecordUser(user, selectedConversation);
+  else showRecordEmpty();
 }
 
 async function loadRecordSettings(options) {
@@ -38,113 +44,202 @@ function pageButtons(target, page, more, load, previous, next) {
   target.append(back, el('small', {}, '第 ' + (page + 1) + ' 页'), forward);
 }
 
+function closeUserOptions() {
+  clearTimeout(userSearchTimer);
+  $('#record-user-options').hidden = true;
+  $('#record-user-search').setAttribute('aria-expanded', 'false');
+  $('#record-user-search').removeAttribute('aria-activedescendant');
+  activeUserOption = -1;
+}
+
 function clearRecords() {
   ++settingsVersion;
+  ++userSearchVersion;
+  ++listVersion;
+  ++timelineVersion;
+  clearTimeout(userSearchTimer);
   recordConfig = undefined;
-  resetRecordList();
+  selectedRecordUser = undefined;
+  selectedConversation = null;
+  userOptions = [];
+  timelineCursors = [null];
+  $('#record-user-search').value = '';
+  for (const id of ['record-user-options', 'record-list', 'record-pages', 'record-title', 'record-detail', 'detail-pages']) $('#' + id).replaceChildren();
+  closeUserOptions();
 }
 
-function resetRecordList() {
-  ++recordVersion;
-  for (const id of ['record-list', 'record-pages', 'record-title', 'record-detail', 'detail-pages']) $('#' + id).replaceChildren();
+function showRecordEmpty() {
+  $('#record-title').replaceChildren(el('h2', {}, '请选择用户'));
+  const hint = recordConfig?.enabled === false ? '在「记录设置」中开启采集后，可查看用户请求时间线。' : '保留期内还没有用户请求记录。';
+  $('#record-detail').replaceChildren(el('div', { class: 'empty' }, hint));
 }
 
-async function searchRecords(page) {
-  resetRecordList();
-  const version = recordVersion;
-  const list = $('#record-list');
-  list.replaceChildren(el('p', { class: 'hint' }, '正在查询…'));
-  const groups = await recordPost({ ...recordQuery, Page: page });
-  if (version !== recordVersion) return;
-  list.replaceChildren();
-  if (!groups.length) {
-    list.append(el('p', { class: 'hint' }, '没有匹配的对话'));
-    const hint = recordConfig?.enabled === false ? '在「记录设置」中开启采集后，可在这里查看用户提问与请求结果。' : '新请求结束后会在这里显示。可调整筛选条件或稍后刷新。';
-    $('#record-detail').append(el('div', { class: 'empty' }, hint));
-    return;
+async function searchRecordUsers(query, open = true) {
+  const version = ++userSearchVersion;
+  const target = $('#record-user-options');
+  userOptions = [];
+  activeUserOption = -1;
+  $('#record-user-search').removeAttribute('aria-activedescendant');
+  target.replaceChildren(el('p', { class: 'hint' }, '正在查找用户…'));
+  target.hidden = !open;
+  $('#record-user-search').setAttribute('aria-expanded', String(open));
+  const users = await recordPost({ View: 'users', User: query });
+  if (version !== userSearchVersion) return;
+  userOptions = users.slice(0, 50);
+  target.replaceChildren();
+  for (const [i, user] of userOptions.entries()) {
+    const button = el('button', { id: 'record-user-option-' + i, role: 'option', 'aria-selected': String(user.UID === selectedRecordUser?.UID) });
+    button.append(el('span', {}, recordUser(user)), el('small', {}, user.Count + ' 次 · ' + recordDate(user.Latest)));
+    button.onclick = guard(() => selectRecordUser(user));
+    target.append(button);
   }
+  if (!users.length) target.append(el('p', { class: 'hint' }, '没有匹配的用户'));
+  if (users.length > 50) target.append(el('p', { class: 'hint' }, '结果较多，请输入用户名或用户 ID 缩小范围。'));
+  return userOptions;
+}
+
+async function selectRecordUser(user, conversation = null) {
+  ++userSearchVersion;
+  clearTimeout(userSearchTimer);
+  selectedRecordUser = user;
+  selectedConversation = conversation;
+  $('#record-user-search').value = recordUser(user);
+  closeUserOptions();
+  timelineCursors = [null];
+  await Promise.all([loadConversations(0), showTimeline(0)]);
+}
+
+async function loadConversations(page) {
+  const version = ++listVersion;
+  const uid = selectedRecordUser.UID;
+  const target = $('#record-list');
+  target.replaceChildren(el('p', { class: 'hint' }, '正在读取对话框…'));
+  $('#record-pages').replaceChildren();
+  const groups = await recordPost({ ...recordQuery, View: 'conversations', UID: uid, Page: page });
+  if (version !== listVersion) return;
+  target.replaceChildren();
   for (const c of groups.slice(0, 40)) {
-    const button = el('button', { class: 'record-item', 'aria-pressed': 'false' });
-    button.append(el('strong', {}, recordUser(c)), el('small', {}, recordDate(c.Latest)), el('span', {}, c.Preview || recordThread(c)),
-      el('small', {}, recordThread(c) + ' · 匹配 ' + c.Count + ' 次'), el('small', { class: c.Failures ? 'record-error' : '' }, c.Failures ? c.Failures + ' 次异常' : ''));
-    button.onclick = guard(() => showConversation(c, button, 0));
-    list.append(button);
+    const button = el('button', { class: 'record-item', 'data-thread': c.Thread, 'aria-pressed': String(c.Thread === selectedConversation?.Thread) });
+    button.append(el('strong', {}, c.Preview || recordThread(c.Thread)), el('small', {}, recordThread(c.Thread)),
+      el('span', {}, '首次 ' + recordDate(c.First) + ' → 最近 ' + recordDate(c.Latest)),
+      el('small', {}, c.Count + ' 次请求' + (c.Failures ? ' · ' + c.Failures + ' 次异常' : '')));
+    button.onclick = guard(() => selectConversation(c));
+    target.append(button);
   }
-  pageButtons($('#record-pages'), page, groups.length > 40, searchRecords, '上一页', '下一页');
-  await showConversation(groups[0], list.firstChild, 0);
+  if (!groups.length) target.append(el('p', { class: 'hint' }, '当前时间范围内没有对话'));
+  pageButtons($('#record-pages'), page, groups.length > 40, loadConversations, '上一页', '下一页');
 }
 
-function renderRecordTurn(group) {
-  const first = group[0], last = group.at(-1);
-  const row = el('details', { class: 'record-turn' }), head = el('summary');
-  const prompt = group.find((r) => r.Preview)?.Preview || recordKinds[first.Kind] || '无摘要';
-  const firstTime = recordDate(first.Started);
-  let failures = 0;
-  row.append(head);
-  for (const r of group) {
-    if (r.Outcome === 'failed' || r.Outcome === 'interrupted') failures++;
-    const meta = [r === first ? firstTime : recordDate(r.Started), recordLabels[r.Outcome], r.Status ? 'HTTP ' + r.Status : '无状态码',
-      r.Duration + ' ms', r.Model, r.Account, r.KeyID ? (r.KeyName || 'Key') + ' #' + r.KeyID : '', r.Tokens ? r.Tokens + ' tokens' : '', r.Cost ? '$' + r.Cost.toFixed(5) : ''];
-    const p = el('p', { class: 'hint' }, meta.filter(Boolean).join(' · '));
-    if (r.Preview && r.Preview !== prompt) p.append(el('strong', {}, r.Preview));
-    row.append(p);
+async function selectConversation(conversation) {
+  selectedConversation = conversation;
+  timelineCursors = [null];
+  await showTimeline(0);
+}
+
+async function showTimeline(page) {
+  const version = ++timelineVersion;
+  const user = selectedRecordUser, conversation = selectedConversation;
+  $('#record-all').setAttribute('aria-pressed', String(!conversation));
+  for (const button of $('#record-list').querySelectorAll('[data-thread]')) button.setAttribute('aria-pressed', String(button.dataset.thread === conversation?.Thread));
+  $('#record-title').replaceChildren(el('h2', {}, recordUser(user)), el('small', {}, conversation ? recordThread(conversation.Thread) : '全部对话'));
+  $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '正在加载时间线…'));
+  $('#detail-pages').replaceChildren();
+  const records = await recordPost({ ...recordQuery, UID: user.UID, Thread: conversation?.Thread, After: timelineCursors[page] });
+  if (version !== timelineVersion) return;
+  const visible = records.slice(0, 100);
+  $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '从早到晚 · 每页最多 100 次请求 · 输入摘要和执行结果，不保存模型回答'));
+  if (!records.length) $('#record-detail').append(el('div', { class: 'empty' }, '当前时间范围内没有请求记录。'));
+  for (const record of visible) $('#record-detail').append(renderRecordEvent(record));
+  if (visible.length) {
+    const last = visible.at(-1);
+    timelineCursors[page + 1] = { Started: last.Started, ID: last.ID };
   }
-  head.append(el('small', {}, firstTime + ' · ' + (first.Model || '未知模型')), el('strong', {}, prompt),
-    el('span', { class: 'record-' + last.Outcome }, (group.length > 1 ? '末次' : '') + recordLabels[last.Outcome] + ' · ' + group.length + ' 次请求' + (failures && group.length > 1 ? ' · ' + failures + ' 次异常' : '')));
+  pageButtons($('#detail-pages'), page, records.length > 100, showTimeline, '更早请求', '后续请求');
+}
+
+function renderRecordEvent(record) {
+  const row = el('article', { class: 'record-event', 'data-started': record.Started, 'data-id': record.ID });
+  const header = el('div', { class: 'record-event-header' });
+  header.append(el('time', { datetime: new Date(record.Started).toISOString() }, recordDate(record.Started)));
+  if (record.Thread) {
+    const button = el('button', { class: 'record-thread', title: record.Thread }, recordThread(record.Thread));
+    button.onclick = guard(() => selectConversation({ Thread: record.Thread }));
+    header.append(button);
+  } else header.append(el('small', {}, '未归类请求'));
+  header.append(el('span', { class: 'record-' + record.Outcome }, recordLabels[record.Outcome] || '未知'));
+  row.append(header, el('p', { class: 'record-prompt' }, record.Preview || recordKinds[record.Kind] || '无输入摘要'));
+  const meta = [record.Status ? 'HTTP ' + record.Status : '无状态码', record.Duration + ' ms', record.Model, record.Account,
+    record.KeyID ? (record.KeyName || 'Key') + ' #' + record.KeyID : '', record.Tokens ? record.Tokens + ' tokens' : '',
+    record.Cost ? '$' + record.Cost.toFixed(5) : ''];
+  const detail = el('details');
+  detail.append(el('summary', {}, '请求详情'), el('p', { class: 'hint' }, meta.filter(Boolean).join(' · ')));
+  row.append(detail);
   return row;
 }
 
-function groupRequests(items, thread) {
-  if (!thread) return items.map((item) => [item]);
-  const groups = [];
-  for (const item of items) {
-    const previous = groups.at(-1);
-    const first = previous?.[0];
-    const continuation = item.Kind === 'continuation' && ['continuation', 'user', 'redacted'].includes(first?.Kind);
-    if (first && first.Turn === item.Turn && (item.Turn || continuation)) previous.push(item);
-    else groups.push([item]);
+function recordUserQuery() {
+  const input = $('#record-user-search').value.trim();
+  return selectedRecordUser && input === recordUser(selectedRecordUser) ? '' : input;
+}
+$('#record-user-search').onfocus = guard(() => searchRecordUsers(recordUserQuery()));
+$('#record-user-search').oninput = () => {
+  ++userSearchVersion;
+  clearTimeout(userSearchTimer);
+  userOptions = [];
+  activeUserOption = -1;
+  $('#record-user-search').removeAttribute('aria-activedescendant');
+  $('#record-user-options').replaceChildren();
+  userSearchTimer = setTimeout(guard(() => searchRecordUsers($('#record-user-search').value.trim())), 200);
+};
+$('#record-user-toggle').onclick = guard(async () => {
+  if ($('#record-user-options').hidden) await searchRecordUsers(recordUserQuery());
+  else closeUserOptions();
+});
+$('#record-user-search').onkeydown = guard(async (event) => {
+  if (event.key === 'Escape') closeUserOptions();
+  if (event.key === 'Enter' && activeUserOption >= 0 && !$('#record-user-options').hidden) {
+    event.preventDefault();
+    await selectRecordUser(userOptions[activeUserOption]);
   }
-  return groups;
-}
-
-async function showConversation(c, button, page) {
-  const version = ++recordVersion;
-  for (const b of $('#record-list').children) b.setAttribute('aria-pressed', String(b === button));
-  const detail = $('#record-detail');
-  $('#record-title').replaceChildren(el('h2', {}, recordUser(c)), el('small', {}, recordThread(c)));
-  $('#detail-pages').replaceChildren();
-  detail.replaceChildren(el('p', { class: 'hint' }, '正在加载…'));
-  const records = await recordPost({ UID: c.UID, Thread: c.Thread, Page: page });
-  if (version !== recordVersion) return;
-  detail.replaceChildren(el('p', { class: 'hint' }, c.Thread ? '按发送时间排列，每页最多 100 次请求。展开提问查看本页的自动续跑和重试。' : '请求缺少可靠对话标识，以下记录按时间独立展示。'));
-  const turns = groupRequests(records.slice(0, 100).reverse(), c.Thread);
-  detail.append(...turns.map(renderRecordTurn));
-  pageButtons($('#detail-pages'), page, records.length > 100, (p) => showConversation(c, button, p), '更新请求', '更早请求');
-}
-
+  if (['ArrowDown', 'ArrowUp'].includes(event.key) && userOptions.length && !$('#record-user-options').hidden) {
+    event.preventDefault();
+    const forward = event.key === 'ArrowDown';
+    activeUserOption = activeUserOption < 0 ? (forward ? 0 : userOptions.length - 1) : (activeUserOption + (forward ? 1 : userOptions.length - 1)) % userOptions.length;
+    const options = $('#record-user-options').children;
+    for (const [i, option] of Array.from(options).entries()) option.classList.toggle('active', i === activeUserOption);
+    $('#record-user-search').setAttribute('aria-activedescendant', 'record-user-option-' + activeUserOption);
+    options[activeUserOption].scrollIntoView({ block: 'nearest' });
+  }
+});
+$('.record-user-picker').addEventListener('focusout', (event) => { if (!$('.record-user-picker').contains(event.relatedTarget)) closeUserOptions(); });
+document.addEventListener('pointerdown', (event) => { if (!$('.record-user-picker').contains(event.target)) closeUserOptions(); });
+$('#record-all').onclick = guard(() => selectedRecordUser && selectConversation(null));
 $('#record-config').onclick = () => {
   const form = $('#record-settings');
   form.hidden = !form.hidden;
   $('#record-config').setAttribute('aria-expanded', String(!form.hidden));
 };
-$('#record-settings').onsubmit = guard(async (e) => {
-  e.preventDefault();
+$('#record-settings').onsubmit = guard(async (event) => {
+  event.preventDefault();
   if (!recordConfig) throw new Error('请先刷新记录设置');
   const days = Number($('#record-days').value), enabled = $('#record-enabled').checked;
   if (days < recordConfig.days && !confirm('将清理超过 ' + days + ' 天的输入和结果，清理后无法恢复。继续保存？')) return;
   if (!await loadRecordSettings({ method: 'PUT', body: JSON.stringify({ enabled, days }) })) return;
   notice('记录设置已保存，网关将在数秒内同步');
-  await searchRecords(0);
+  if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
 });
-$('#record-filters').onsubmit = guard(async (e) => {
-  e.preventDefault();
-  const { from, to, ...fields } = Object.fromEntries(new FormData(e.target));
+$('#record-filters').onsubmit = guard(async (event) => {
+  event.preventDefault();
+  const { from, to } = Object.fromEntries(new FormData(event.target));
   if (from && to && to < from) throw new Error('结束日期不能早于开始日期');
   const end = to && new Date(to + 'T00:00:00');
-  recordQuery = { ...fields, Since: from ? Date.parse(from + 'T00:00:00') : 0, Until: end ? end.setDate(end.getDate() + 1) : 0 };
-  await searchRecords(0);
+  recordQuery = { Since: from ? Date.parse(from + 'T00:00:00') : 0, Until: end ? end.setDate(end.getDate() + 1) : 0 };
+  if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
 });
-$('#record-filters').onreset = guard(async () => { recordQuery = {}; await searchRecords(0); });
+$('#record-filters').onreset = guard(async () => {
+  recordQuery = {};
+  if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
+});
 document.addEventListener('accessdenied', clearRecords);
 const refreshRecords = guard(openRecords);
 $('#record-refresh').onclick = refreshRecords;

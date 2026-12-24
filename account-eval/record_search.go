@@ -9,22 +9,29 @@ import (
 )
 
 type recordFilter struct {
-	User, Model, Keyword, Outcome string
-	Since, Until                  int64
-	Page                          int
+	Since, Until int64
 }
 
 type conversation struct {
-	UID                       int64
-	Username, Thread, Preview string
-	Latest, Count, Failures   int64
+	Thread, Preview                string
+	First, Latest, Count, Failures int64
+}
+
+type recordUser struct {
+	UID           int64
+	Username      string
+	Latest, Count int64
+}
+
+type recordCursor struct {
+	Started, ID int64
 }
 
 type requestDetail struct {
-	Started, Duration, KeyID, Tokens                      int64
-	Status                                                int
-	Cost                                                  float64
-	Turn, Kind, Preview, Model, Account, KeyName, Outcome string
+	ID, Started, Duration, KeyID, Tokens                    int64
+	Status                                                  int
+	Cost                                                    float64
+	Kind, Preview, Model, Account, KeyName, Outcome, Thread string
 }
 
 func (s *Server) recordSettings(w http.ResponseWriter, r *http.Request) {
@@ -61,13 +68,19 @@ func (s *Server) recordSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		recordFilter
-		UID    *int64
-		Thread string
+		View, User string
+		UID        *int64
+		Thread     *string
+		Page       int
+		After      *recordCursor
 	}
 	if !decode(w, r, &q) {
 		return
 	}
-	if q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || len(q.Keyword) > 1024 || len(q.Model) > 256 || len(q.Outcome) > 24 || q.Thread != "" && !validID.MatchString(q.Thread) {
+	if q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || q.Since < 0 || q.Until < 0 ||
+		q.Until > 0 && q.Until <= q.Since || q.UID != nil && *q.UID < 0 ||
+		q.Thread != nil && *q.Thread != "" && !validID.MatchString(*q.Thread) ||
+		q.After != nil && (q.After.Started < 0 || q.After.ID < 1) {
 		bad(w, 400, "筛选条件无效")
 		return
 	}
@@ -75,60 +88,42 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	var data any
 	var err error
-	if q.UID == nil {
-		data, err = s.records.conversations(ctx, q.recordFilter)
-	} else {
-		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.Page)
+	switch {
+	case q.View == "users":
+		data, err = s.records.users(ctx, q.User)
+	case q.View == "conversations" && q.UID != nil:
+		data, err = s.records.conversations(ctx, *q.UID, q.recordFilter, q.Page)
+	case q.View == "" && q.UID != nil:
+		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.recordFilter, q.After)
+	default:
+		bad(w, 400, "查询范围无效")
+		return
 	}
 	if err != nil {
-		bad(w, 503, "请求记录查询失败，请缩小时间范围")
+		bad(w, 503, "请求记录查询失败，请稍后重试")
 		return
 	}
 	jsonReply(w, 200, data)
 }
 
-// Filters select conversations. Opening one always returns the full sequence
-// within retention, including the requests that did not match the filters.
-func (s *requestLog) conversations(ctx context.Context, q recordFilter) ([]conversation, error) {
-	where := []string{"started>=?"}
-	args := []any{max(s.settings.Load().cutoff(), q.Since)}
-	add := func(condition string, values ...any) {
-		where = append(where, condition)
-		args = append(args, values...)
+func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, error) {
+	where := "started>=?"
+	args := []any{s.settings.Load().cutoff()}
+	if query != "" {
+		where += " AND (instr(lower(username),lower(?))>0 OR CAST(uid AS TEXT)=?)"
+		args = append(args, query, strings.TrimPrefix(query, "#"))
 	}
-	if q.Until > 0 {
-		add("started<?", q.Until)
-	}
-	if q.User != "" {
-		add("instr(lower(username),lower(?))>0 OR CAST(uid AS TEXT)=?", q.User, strings.TrimPrefix(q.User, "#"))
-	}
-	if q.Model != "" {
-		add("instr(lower(model),lower(?))>0", q.Model)
-	}
-	if q.Keyword != "" {
-		add("instr(lower(preview),lower(?))>0", q.Keyword)
-	}
-	if q.Outcome != "" {
-		add("outcome=?", q.Outcome)
-	}
-	args = append(args, 40*q.Page)
-	rows, err := s.db.QueryContext(ctx, `WITH matched AS NOT MATERIALIZED (
- SELECT * FROM requests WHERE (`+strings.Join(where, ") AND (")+`)
- ), groups AS (
- SELECT uid,thread,username,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures
- FROM matched
- GROUP BY uid,thread ORDER BY latest DESC,uid,thread LIMIT 41 OFFSET ?)
- SELECT g.uid,g.thread,g.username,g.latest,g.n,g.failures,
- coalesce((SELECT substr(preview,1,64) FROM matched r WHERE r.uid=g.uid AND r.thread=g.thread AND r.preview<>'' ORDER BY started DESC,id DESC LIMIT 1),'')
- FROM groups g ORDER BY latest DESC,uid,thread`, args...)
+	// SQLite selects the bare username from the row supplying max(started).
+	rows, err := s.db.QueryContext(ctx, `SELECT uid,username,max(started),count(*)
+ FROM requests WHERE `+where+` GROUP BY uid ORDER BY max(started) DESC,uid LIMIT 51`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []conversation{}
+	items := []recordUser{}
 	for rows.Next() {
-		var v conversation
-		if err := rows.Scan(&v.UID, &v.Thread, &v.Username, &v.Latest, &v.Count, &v.Failures, &v.Preview); err != nil {
+		var v recordUser
+		if err := rows.Scan(&v.UID, &v.Username, &v.Latest, &v.Count); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
@@ -136,9 +131,54 @@ func (s *requestLog) conversations(ctx context.Context, q recordFilter) ([]conve
 	return items, rows.Err()
 }
 
-func (s *requestLog) timeline(ctx context.Context, uid int64, thread string, page int) ([]requestDetail, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT started,duration,key_id,key_name,tokens,cost,status,turn,kind,preview,model,account,outcome
- FROM requests WHERE uid=? AND thread=? AND started>=? ORDER BY started DESC,id DESC LIMIT 101 OFFSET ?`, uid, thread, s.settings.Load().cutoff(), page*100)
+func (s *requestLog) recordRange(uid int64, q recordFilter) (string, []any) {
+	where := "uid=? AND started>=?"
+	args := []any{uid, max(s.settings.Load().cutoff(), q.Since)}
+	if q.Until > 0 {
+		where += " AND started<?"
+		args = append(args, q.Until)
+	}
+	return where, args
+}
+
+func (s *requestLog) conversations(ctx context.Context, uid int64, q recordFilter, page int) ([]conversation, error) {
+	where, args := s.recordRange(uid, q)
+	args = append(args, page*40)
+	rows, err := s.db.QueryContext(ctx, `WITH matched AS NOT MATERIALIZED (
+ SELECT * FROM requests WHERE `+where+`
+ ), groups AS (
+ SELECT thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures
+ FROM matched GROUP BY thread ORDER BY latest DESC,thread LIMIT 41 OFFSET ?)
+ SELECT g.thread,g.first,g.latest,g.n,g.failures,
+ coalesce((SELECT substr(preview,1,64) FROM matched r WHERE r.thread=g.thread AND r.preview<>'' ORDER BY started,id LIMIT 1),'')
+ FROM groups g ORDER BY latest DESC,thread`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []conversation{}
+	for rows.Next() {
+		var v conversation
+		if err := rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Preview); err != nil {
+			return nil, err
+		}
+		items = append(items, v)
+	}
+	return items, rows.Err()
+}
+
+func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, q recordFilter, after *recordCursor) ([]requestDetail, error) {
+	where, args := s.recordRange(uid, q)
+	if thread != nil {
+		where += " AND thread=?"
+		args = append(args, *thread)
+	}
+	if after != nil {
+		where += " AND (started,id)>(?,?)"
+		args = append(args, after.Started, after.ID)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id,started,duration,key_id,key_name,tokens,cost,status,kind,preview,model,account,outcome,thread
+ FROM requests WHERE `+where+` ORDER BY started,id LIMIT 101`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +186,7 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread string, pag
 	items := []requestDetail{}
 	for rows.Next() {
 		var v requestDetail
-		if err := rows.Scan(&v.Started, &v.Duration, &v.KeyID, &v.KeyName, &v.Tokens, &v.Cost, &v.Status, &v.Turn, &v.Kind, &v.Preview, &v.Model, &v.Account, &v.Outcome); err != nil {
+		if err := rows.Scan(&v.ID, &v.Started, &v.Duration, &v.KeyID, &v.KeyName, &v.Tokens, &v.Cost, &v.Status, &v.Kind, &v.Preview, &v.Model, &v.Account, &v.Outcome, &v.Thread); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
