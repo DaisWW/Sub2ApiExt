@@ -41,6 +41,7 @@ type requestModel struct {
 }
 
 type policyHandler struct {
+	records      *recorder
 	proxy        *httputil.ReverseProxy
 	evalProxy    *httputil.ReverseProxy
 	rules        []compiledRule
@@ -93,7 +94,13 @@ func main() {
 	evalProxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) {
 		http.Error(w, "account evaluation service unavailable", http.StatusBadGateway)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	records := newRecorder()
+	done := make(chan struct{})
+	go func() { records.run(ctx, "/records/requests.sock"); close(done) }()
+	defer func() { cancel(); <-done }()
 	handler := &policyHandler{
+		records:      records,
 		proxy:        proxy,
 		evalProxy:    evalProxy,
 		rules:        rules,
@@ -212,6 +219,11 @@ func (h *policyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.evalProxy.ServeHTTP(w, r)
 		return
+	}
+	if h.records != nil && h.records.enabled.Load() && recordable(r) {
+		trace := h.records.observe(w, r)
+		defer trace.finish(r)
+		w = trace
 	}
 	userAgent := r.Header.Get("User-Agent")
 	if !h.matchesAnyClient(userAgent) || r.Body == nil {

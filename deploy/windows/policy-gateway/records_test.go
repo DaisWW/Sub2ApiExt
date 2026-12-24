@@ -1,0 +1,298 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/klauspost/compress/zstd"
+)
+
+func TestLatestInput(t *testing.T) {
+	p := newParser()
+	defer p.close()
+	cases := []struct{ input, text, kind string }{
+		{`{"input":[{"role":"user","content":"历史"},{"role":"assistant","content":"回复"},{"role":"user","content":[{"type":"input_image","image_url":"file"},{"type":"input_text","text":"当前, \"]}"}]}]}`, `当前, "]}`, "user"},
+		{`{"messages":[{"role":"user","content":"旧问题"},{"role":"tool","content":"stdout"}]}`, "", "continuation"},
+		{`{"input":[{"role":"user","content":"旧问题"},{"type":"function_call_output","output":"tool"}]}`, "", "continuation"},
+		{`{"messages":[{"role":"user","content":[{"type":"tool_result","content":"result"}]}]}`, "", "continuation"},
+		{`{"input":"# AGENTS.md instructions for project"}`, "", "skipped"},
+		{`{"input":"Bearer synthetic"}`, "", "redacted"},
+		{`{"input":"password example"}`, "", "redacted"},
+		{`{"input":"https://name:pass@example.org"}`, "", "redacted"},
+		{`{"input":"sk-synthetic-value"}`, "", "redacted"},
+		{`{"input":"简单测试"}`, "简单测试", "user"},
+		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"历史"},`, 32) + `{"type":"text","text":"当前"}]}]}`, "当前", "user"},
+		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"上下文"},`, 32) + `{"type":"tool_result"}]}]}`, "", "continuation"},
+		{`{"input":"# Files mentioned by the user:\nexample.txt\n## My request:\n请看一下"}`, "请看一下", "user"},
+		{`{"input":"` + strings.Repeat("测", 220) + `"}`, strings.Repeat("测", 200), "user"},
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	for _, tc := range cases {
+		for _, encoding := range []string{"", "zstd"} {
+			payload := []byte(tc.input)
+			if encoding == "zstd" {
+				payload = enc.EncodeAll(payload, nil)
+			}
+			got := p.parse(payload, encoding)
+			if got.kind != tc.kind || got.text != tc.text {
+				t.Errorf("%s: %.80s %+v", encoding, tc.input, got)
+			}
+		}
+	}
+}
+
+func recordingProxy(t *testing.T, reply http.Handler) (*policyHandler, *net.UnixConn) {
+	t.Helper()
+	backend := httptest.NewServer(reply)
+	t.Cleanup(backend.Close)
+	addr := t.TempDir() + "/test.sock"
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: addr, Net: "unixgram"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	s := newRecorder()
+	done := make(chan struct{})
+	go func() { s.run(ctx, addr); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	for i := 0; i < 100 && !s.enabled.Load(); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !s.enabled.Load() {
+		t.Fatal("heartbeat missing")
+	}
+	target, _ := url.Parse(backend.URL)
+	return &policyHandler{proxy: httputil.NewSingleHostReverseProxy(target), records: s}, conn
+}
+
+func TestCompressedPreviewLimits(t *testing.T) {
+	p := newParser()
+	defer p.close()
+	for _, n := range []int{maxCapture + 1, 16} {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		if _, err := fmt.Fprintf(gz, `{"input":"%s"}`, strings.Repeat("测", n/3)); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := p.parse(buf.Bytes(), "gzip")
+		if n > maxCapture && got.kind != "skipped" || n <= maxCapture && got.kind != "user" {
+			t.Fatalf("gzip size %d: %s", n, got.kind)
+		}
+	}
+}
+
+func TestAbortedResponse(t *testing.T) {
+	s := newRecorder()
+	r := httptest.NewRequest("POST", "/v1/responses", nil)
+	trace := s.observe(httptest.NewRecorder(), r)
+	defer func() {
+		if recover() != http.ErrAbortHandler {
+			t.Fatal("proxy abort must propagate")
+		}
+		if v := <-s.results; v.Outcome != "interrupted" {
+			t.Fatalf("partial HTTP 200: %s", v.Outcome)
+		}
+	}()
+	defer trace.finish(r)
+	io.WriteString(trace, "partial")
+	panic(http.ErrAbortHandler)
+}
+
+func TestRecordStream(t *testing.T) {
+	h, conn := recordingProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("X-Client-Request-ID", "00000000-0000-0000-0000-000000000001")
+		w.Header().Set("Content-Type", "text/event-stream")
+		if r.URL.Query().Get("case") == "reject" {
+			w.WriteHeader(429)
+			return
+		}
+		io.WriteString(w, "data: {\"type\":\"response.")
+		w.(http.Flusher).Flush()
+		switch r.URL.Query().Get("case") {
+		case "good":
+			io.WriteString(w, "completed\"}\n\n")
+		case "bad":
+			io.WriteString(w, "failed\"}\n\ndata: [DONE]\n\n")
+		case "cut":
+			io.WriteString(w, "output_text.delta\"}\n\n")
+		case "partial":
+			io.WriteString(w, "output_text.delta\"}\n\nevent: response.completed\ndata: {")
+		case "long":
+			io.WriteString(w, "completed\",\"response\":{\"output\":\""+strings.Repeat("x", 4096)+"\"}}\n\n")
+		}
+	}))
+	for name, want := range map[string]string{"good": "success", "long": "success", "bad": "failed", "cut": "interrupted", "partial": "interrupted", "reject": "failed"} {
+		r := httptest.NewRequest("POST", "/v1/responses?case="+name, strings.NewReader(`{"input":"hello"}`))
+		r.Header.Set("Session_Id", "test-session")
+		r.Header.Set("Authorization", "Bearer synthetic-secret")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var v record
+		conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		for v.Outcome == "" {
+			buf := make([]byte, 4096)
+			n, _, err := conn.ReadFromUnix(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(buf[:n], []byte("synthetic-secret")) || bytes.Contains(buf[:n], []byte("test-session")) || json.Unmarshal(buf[:n], &v) != nil {
+				t.Fatal("invalid wire record")
+			}
+		}
+		if v.Outcome != want || v.Preview != "hello" || v.Thread != correlation("test-session") || v.ID == "" {
+			t.Errorf("%s %+v", name, v)
+		}
+	}
+}
+
+func TestRecordTerminalEvents(t *testing.T) {
+	long := strings.Repeat("x", 4096)
+	for _, tc := range []struct{ mime, body, want string }{
+		{"text/event-stream", "event: response.completed\ndata: {\n\n", "interrupted"},
+		{"text/event-stream", "event: response.completed\ndata: {}\n", "interrupted"},
+		{"text/event-stream", "event: response.completed\ndata: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n", "failed"},
+		{"text/event-stream", "data: {\"type\":\"response.completed\",\"text\":\"" + long + "\n\n", "interrupted"},
+		{"text/event-stream", "data: {\"error\":{\"message\":\"" + long + "\"}}\r\n\r\ndata: [DONE]\r\n\r\n", "failed"},
+		{"text/event-stream", "data: {\"type\":\"message_stop\"}\r\n\r\n", "success"},
+		{"text/event-stream", "data: {\"delta\":\"response.failed\"}\n\ndata: [DONE]\n\n", "success"},
+		{"application/json", `{"error":{"message":"aborted"}}`, "failed"},
+		{"application/json", `{"status":"incomplete","output":[]}`, "failed"},
+		{"application/json", `{"status":"completed","output":"failed"}`, "success"},
+		{"application/json", `{"status":`, "interrupted"},
+	} {
+		s := newRecorder()
+		r := httptest.NewRequest("POST", "/v1/responses", nil)
+		w := httptest.NewRecorder()
+		trace := s.observe(w, r)
+		trace.Header().Set("Content-Type", tc.mime)
+		for i := 0; i < len(tc.body); i += 7 {
+			io.WriteString(trace, tc.body[i:min(i+7, len(tc.body))])
+		}
+		trace.finish(r)
+		if v := <-s.results; v.Outcome != tc.want || w.Body.String() != tc.body {
+			t.Errorf("%.60q: got %s, want %s, forwarded %v", tc.body, v.Outcome, tc.want, w.Body.String() == tc.body)
+		}
+	}
+}
+
+func TestCompletedBeforeDisconnect(t *testing.T) {
+	s := newRecorder()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	w := httptest.NewRecorder()
+	trace := s.observe(w, r)
+	trace.Header().Set("Content-Type", "text/event-stream")
+	io.WriteString(trace, "event: response.completed\ndata: {}\n\n")
+	cancel()
+	trace.finish(r)
+	if v := <-s.results; v.Outcome != "success" {
+		t.Errorf("client closed after completed event: %s", v.Outcome)
+	}
+}
+
+func TestSaturationDoesNotChangeResponse(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) }))
+	defer backend.Close()
+	target, _ := url.Parse(backend.URL)
+	s := newRecorder()
+	s.enabled.Store(true)
+	for i := 0; i < cap(s.results); i++ {
+		s.results <- record{}
+	}
+	h := &policyHandler{proxy: httputil.NewSingleHostReverseProxy(target), records: s}
+	for i := 0; i < 6; i++ {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/responses", strings.NewReader("some data")))
+		if w.Body.String() != "some data" || w.Code != 200 {
+			t.Fatal("forwarding changed")
+		}
+	}
+	if s.dropped.Load() != 6 {
+		t.Fatal("overflow not counted")
+	}
+}
+
+// Explicit opt-in local comparison. No real credentials, user payloads or model calls.
+func TestRecordLatency(t *testing.T) {
+	if os.Getenv("RECORD_BENCH") != "1" {
+		t.Skip("set RECORD_BENCH=1")
+	}
+	h, conn := recordingProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"type\":\"response.output_text.delta\"}\n\n")
+		w.(http.Flusher).Flush()
+		io.WriteString(w, "event: response.completed\ndata: {}\n\n")
+	}))
+	go func() {
+		var buf [4096]byte
+		for {
+			if _, _, err := conn.ReadFromUnix(buf[:]); err != nil {
+				return
+			}
+		}
+	}()
+	plain := &policyHandler{proxy: h.proxy}
+	off, on := httptest.NewServer(plain), httptest.NewServer(h)
+	defer off.Close()
+	defer on.Close()
+	for _, kb := range []int{16, 512, 1536} {
+		body := []byte(`{"input":[{"role":"assistant","content":"` + strings.Repeat("x", kb*1024) + `"},{"role":"user","content":"test input"}]}`)
+		var samples [2][]int
+		for i := 0; i < 130; i++ {
+			for j := 0; j < 2; j++ {
+				idx := (i + j) % 2
+				url := []string{off.URL, on.URL}[idx] + "/v1/responses"
+				start := time.Now()
+				resp, err := http.Post(url, "application/json", bytes.NewReader(body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var first [1]byte
+				_, err = io.ReadFull(resp.Body, first[:])
+				elapsed := time.Since(start)
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i >= 10 {
+					samples[idx] = append(samples[idx], int(elapsed.Microseconds()))
+				}
+			}
+			time.Sleep(time.Duration(5+kb/90) * time.Millisecond)
+		}
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		for i, a := range samples {
+			slices.Sort(a)
+			fmt.Printf("%dKiB on=%d n=%d p50=%d us p95=%d us\n", kb, i, len(a), a[len(a)/2], a[113])
+		}
+		fmt.Printf("combined live heap %.1f MiB, dropped %d\n", float64(m.HeapAlloc)/(1<<20), h.records.dropped.Load())
+	}
+}

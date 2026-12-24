@@ -19,6 +19,7 @@ services:
       POLICY_UPSTREAM: http://sub2api:8080
     volumes:
       - ./policy-gateway/config.json:/etc/sub2api-policy/config.json:ro
+      - request-link:/records
     depends_on:
       sub2api:
         condition: service_healthy
@@ -30,3 +31,7 @@ services:
       timeout: 5s
       retries: 6
       start_period: 5s
+
+volumes:
+  request-link:
+    name: sub2api-request-link

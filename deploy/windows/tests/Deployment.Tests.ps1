@@ -149,6 +149,22 @@ try {
     try { Start-Sub2ApiComposeServices -Context $context } catch { $failed = $true }
     Assert-DeploymentTest ($failed -and $script:calls.Count -eq 0) 'Invalid policy config must fail before changing containers.'
     Write-Host 'PASS: port conflict simulation, both policy transitions, repeat deployment and invalid config.'
+
+    $staged = New-Sub2ApiContext -ManagerRoot (Split-Path -Parent $PSScriptRoot)
+    $staged.PolicyGatewayConfigFile = Join-Path $testRoot 'policy-gateway\config.json'
+    $staged.PolicyGatewayRuntimeRoot = Join-Path $testRoot 'policy-gateway'
+    $staged.PolicyGatewayOverrideFile = Join-Path $testRoot 'docker-compose.policy-gateway.yml'
+    Assert-DeploymentTest (Sync-Sub2ApiPolicyGatewayAssets -Context $staged) 'Initial install must stage the policy.'
+    Write-Sub2ApiJsonFile -Path $staged.PolicyGatewayConfigFile -Value @{ enabled = $false }
+    Add-Content -LiteralPath $staged.PolicyGatewayOverrideFile -Value '# preserved'
+    $overrideHash = (Get-FileHash -LiteralPath $staged.PolicyGatewayOverrideFile).Hash
+    [void](Sync-Sub2ApiPolicyGatewayAssets -Context $staged -CodeOnly)
+    Assert-DeploymentTest (-not (Test-Sub2ApiPolicyGatewayEnabled -Context $staged)) 'Evaluator update replaced policy.'
+    Assert-DeploymentTest ((Get-FileHash -LiteralPath $staged.PolicyGatewayOverrideFile).Hash -eq $overrideHash) 'Evaluator update replaced Compose settings.'
+    foreach ($file in @('Dockerfile','main.go','go.mod','go.sum','records.go','preview.go')) {
+        Assert-DeploymentTest (Test-Path -LiteralPath (Join-Path $staged.PolicyGatewayRuntimeRoot $file) -PathType Leaf) "Gateway asset missing: $file"
+    }
+    Write-Host 'PASS: gateway build files, standalone upgrade and runtime configuration preservation.'
 } finally {
     Remove-Sub2ApiSafeItem -Path $testRoot -AllowedRoot ([System.IO.Path]::GetTempPath())
 }

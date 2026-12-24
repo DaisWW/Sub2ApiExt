@@ -1,0 +1,8 @@
+# Standalone upgrade of a gateway deployed before request recording.
+services:
+  policy-gateway:
+    volumes:
+      - request-link:/records
+volumes:
+  request-link:
+    name: sub2api-request-link

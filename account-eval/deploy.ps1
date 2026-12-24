@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot '..\scripts\deploy-common.ps1')
 . (Join-Path $PSScriptRoot '..\deploy\windows\modules\Common.ps1')
+. (Join-Path $PSScriptRoot '..\deploy\windows\modules\Deployment.ps1')
 
 $runtimeRoot = Get-ExtensionRuntimeRoot -Service 'account-eval'
 $elevatedExit = Invoke-ExtensionElevated -ScriptPath $PSCommandPath -ProbePath $runtimeRoot
@@ -13,7 +14,7 @@ if ($null -ne $elevatedExit) { exit [int]$elevatedExit }
 
 Assert-ExtensionDocker
 $sub2api = Get-Sub2ApiDockerContext
-$mainContext = New-Sub2ApiContext
+$mainContext = New-Sub2ApiContext -ManagerRoot (Join-Path $PSScriptRoot '..\deploy\windows')
 if (-not (Test-Sub2ApiDeploymentExists -Context $mainContext) -or
         -not (Test-Sub2ApiPolicyGatewayEnabled -Context $mainContext) -or
         -not (Test-ExtensionContainerExists -Name 'sub2api-policy-gateway')) {
@@ -96,16 +97,18 @@ Write-ExtensionEnvFile -Path (Join-Path $runtimeRoot 'database.runtime.env') -Va
 Grant-ExtensionRuntimeAccess -Path $runtimeRoot -SensitiveFiles @(
     (Join-Path $runtimeRoot 'database.runtime.env'), $settingsPath
 )
+# Preserve local policy and Compose settings on standalone upgrades.
+[void](Sync-Sub2ApiPolicyGatewayAssets -Context $mainContext -CodeOnly)
+$gatewayArgs = @()
+if (-not (Select-String -LiteralPath $mainContext.PolicyGatewayOverrideFile -SimpleMatch 'request-link:/records' -Quiet)) {
+    $recordOverride = Join-Path $runtimeRoot 'docker-compose.records.yml'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'compose.records.yml') -Destination $recordOverride -Force
+    $gatewayArgs = @('-f', $recordOverride)
+}
+Invoke-Sub2ApiCompose -Context $mainContext -Arguments ($gatewayArgs + @('up', '-d', '--no-deps', '--build', 'policy-gateway'))
+Wait-ExtensionContainer -Name 'sub2api-policy-gateway'
 Start-ExtensionCompose -RuntimeRoot $runtimeRoot
 Wait-ExtensionContainer -Name 'sub2api-account-eval'
-
-# Update only gateway code. Its existing rules/configuration remain in ProgramData.
-$gatewaySource = Join-Path $PSScriptRoot '..\deploy\windows\policy-gateway'
-foreach ($name in @('Dockerfile', 'go.mod', 'main.go')) {
-    Copy-Item -LiteralPath (Join-Path $gatewaySource $name) -Destination (Join-Path $mainContext.PolicyGatewayRuntimeRoot $name) -Force
-}
-Invoke-Sub2ApiCompose -Context $mainContext -Arguments @('up', '-d', '--no-deps', '--build', 'policy-gateway')
-Wait-ExtensionContainer -Name 'sub2api-policy-gateway'
 # Check the actual route, not just the evaluator's own health endpoint.
 Invoke-ExtensionDocker -Arguments @('exec', 'sub2api-policy-gateway', 'wget', '-q', '-T', '5', '-O', '/dev/null', 'http://127.0.0.1:8080/account-eval/')
 

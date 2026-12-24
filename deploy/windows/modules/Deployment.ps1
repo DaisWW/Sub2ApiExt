@@ -302,7 +302,10 @@ function Initialize-Sub2ApiEnvironmentFile {
 }
 
 function Sync-Sub2ApiPolicyGatewayAssets {
-    param([Parameter(Mandatory = $true)]$Context)
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [switch]$CodeOnly
+    )
 
     $sourceRoot = $Context.PolicyGatewaySourceRoot
     $runtimeRoot = $Context.PolicyGatewayRuntimeRoot
@@ -312,27 +315,33 @@ function Sync-Sub2ApiPolicyGatewayAssets {
         throw 'The policy gateway deployment assets are missing from the manager directory.'
     }
 
-    $sourceConfig = Join-Path $sourceRoot 'config.json'
-    if (-not (Test-Path -LiteralPath $sourceConfig -PathType Leaf)) {
-        throw "The policy gateway configuration is missing: $sourceConfig"
-    }
-    [void](Test-Sub2ApiPolicyGatewayEnabled -Context $Context -ConfigFile $sourceConfig)
-    foreach ($name in @('Dockerfile', 'go.mod', 'main.go')) {
+    $gatewayFiles = @('Dockerfile', 'go.mod', 'go.sum', 'main.go', 'records.go', 'preview.go')
+    foreach ($name in $gatewayFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot $name) -PathType Leaf)) {
             throw "The policy gateway deployment asset is missing: $name"
         }
     }
 
-    $configChanged = -not (Test-Path -LiteralPath $Context.PolicyGatewayConfigFile -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $sourceConfig).Hash -ne (Get-FileHash -LiteralPath $Context.PolicyGatewayConfigFile).Hash
+    $configChanged = $false
+    if (-not $CodeOnly) {
+        $sourceConfig = Join-Path $sourceRoot 'config.json'
+        if (-not (Test-Path -LiteralPath $sourceConfig -PathType Leaf)) {
+            throw "The policy gateway configuration is missing: $sourceConfig"
+        }
+        [void](Test-Sub2ApiPolicyGatewayEnabled -Context $Context -ConfigFile $sourceConfig)
+        $configChanged = -not (Test-Path -LiteralPath $Context.PolicyGatewayConfigFile -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $sourceConfig).Hash -ne (Get-FileHash -LiteralPath $Context.PolicyGatewayConfigFile).Hash
+    }
     New-Item -ItemType Directory -Force -Path $runtimeRoot | Out-Null
-    foreach ($name in @('Dockerfile', 'go.mod', 'main.go')) {
+    foreach ($name in $gatewayFiles) {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination (Join-Path $runtimeRoot $name) -Force
     }
     if ($configChanged) {
         Copy-Item -LiteralPath $sourceConfig -Destination $Context.PolicyGatewayConfigFile -Force
     }
-    Copy-Item -LiteralPath $overrideSource -Destination $Context.PolicyGatewayOverrideFile -Force
+    if (-not $CodeOnly -or -not (Test-Path -LiteralPath $Context.PolicyGatewayOverrideFile -PathType Leaf)) {
+        Copy-Item -LiteralPath $overrideSource -Destination $Context.PolicyGatewayOverrideFile -Force
+    }
     return $configChanged
 }
 
