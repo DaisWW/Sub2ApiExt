@@ -52,7 +52,7 @@ func TestAdminBoundarySnapshotsRetryAndMarks(t *testing.T) {
 		return w
 	}
 	for _, token := range []string{"", "user-token", "expired-token"} {
-		for _, endpoint := range []string{"catalog", "suites", "runs", "results/1", "fingerprint/environment"} {
+		for _, endpoint := range []string{"catalog", "suites", "runs", "results/1", "fingerprint/environment", "records", "records/search"} {
 			w := request("GET", endpoint, "", token)
 			want := 401
 			if token == "user-token" {

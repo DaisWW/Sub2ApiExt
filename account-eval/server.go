@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -22,6 +23,7 @@ type AccountSource interface {
 }
 
 type Server struct {
+	records *requestLog
 	store   *Store
 	source  AccountSource
 	engine  *Engine
@@ -53,6 +55,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func (s *Server) handler() http.Handler {
 	api := http.NewServeMux()
+	api.HandleFunc("GET /api/records", s.recordSettings)
+	api.HandleFunc("PUT /api/records", s.recordSettings)
+	api.HandleFunc("POST /api/records/search", s.recordSearch)
 	api.HandleFunc("GET /api/fingerprint/environment", func(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, http.StatusOK, s.engine.fingerprints.status())
 	})
@@ -146,13 +151,21 @@ func (s *Server) handler() http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		r = r.WithContext(ctx)
-		if err := s.gateway.admin(ctx, r.Header); err != nil {
+		adminID, err := s.gateway.admin(ctx, r.Header)
+		if err != nil {
 			status := 401
 			if errors.Is(err, errForbidden) {
 				status = 403
 			}
 			bad(w, status, err.Error())
 			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/records") {
+			if s.records == nil {
+				bad(w, 503, "请求记录不可用，请检查测评数据卷")
+				return
+			}
+			log.Printf("request records access admin=%d method=%s", adminID, r.Method)
 		}
 		api.ServeHTTP(w, r)
 	}))

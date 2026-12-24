@@ -162,21 +162,22 @@ func (g *Gateway) call(ctx context.Context, method, path string, body any, heade
 	return nil
 }
 
-func (g *Gateway) admin(ctx context.Context, headers http.Header) error {
+func (g *Gateway) admin(ctx context.Context, headers http.Header) (int64, error) {
 	if !strings.HasPrefix(headers.Get("Authorization"), "Bearer ") || len(headers.Get("Authorization")) < 10 {
-		return fmt.Errorf("请先在主站登录管理员账户")
+		return 0, fmt.Errorf("请先在主站登录管理员账户")
 	}
 	var user struct {
+		ID     int64  `json:"id"`
 		Role   string `json:"role"`
 		Status string `json:"status"`
 	}
 	if err := g.call(ctx, http.MethodGet, "/api/v1/auth/me", nil, headers, &user); err != nil {
-		return fmt.Errorf("登录已失效或主服务无法验证，请重新登录")
+		return 0, fmt.Errorf("登录已失效或主服务无法验证，请重新登录")
 	}
 	if user.Role != "admin" || (user.Status != "" && user.Status != "active") {
-		return errForbidden
+		return 0, errForbidden
 	}
-	return nil
+	return user.ID, nil
 }
 
 func (g *Gateway) menu(ctx context.Context, headers http.Header, desired Menu) (Menu, error) {

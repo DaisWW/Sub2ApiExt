@@ -73,6 +73,13 @@ func run(install bool, publicURL string) error {
 	engine := &Engine{store: store, load: source.credential, allowPrivate: env("EVAL_ALLOW_PRIVATE_HOSTS", "false") == "true", wake: make(chan struct{}, 1),
 		fingerprints: fingerprintLibrary{cache: filepath.Join(filepath.Dir(path), "lmfpd", "data.bin")}}
 	server := &Server{store: store, source: source, engine: engine, gateway: gateway}
+	records, recordErr := openRecords(ctx, filepath.Join(filepath.Dir(path), "requests.db"), "/records/requests.sock", pg)
+	if recordErr != nil {
+		log.Print("请求记录不可用，请检查数据卷")
+	} else {
+		server.records = records
+		defer records.close()
+	}
 	httpServer := &http.Server{Addr: env("EVAL_LISTEN", ":8091"), Handler: server.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	engineDone := make(chan error, 1)
 	go func() { engineDone <- engine.loop(ctx); stop() }()
