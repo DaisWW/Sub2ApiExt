@@ -81,6 +81,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px clamp(20px, 3vw, 48px) 6
 .record-event::before { position: absolute; top: 22px; left: -5px; width: 8px; height: 8px; border-radius: 50%; background: var(--blue); content: ''; }
 .record-event-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
 .record-thread { min-height: 26px; padding: 2px 7px; color: var(--blue); font-size: 11px; }
+.record-turn-summary { color: var(--blue); }
 .record-prompt { margin: 10px 0 0; color: var(--text); font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .record-event details { margin: 10px 0 0; padding: 6px 10px; }
 .record-event .hint { overflow-wrap: anywhere; }

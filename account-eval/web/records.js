@@ -147,9 +147,15 @@ async function showTimeline(page) {
   const records = await recordPost({ UID: user.UID, Thread: conversation?.Thread, After: timelineCursors[page] });
   if (version !== timelineVersion) return;
   const visible = records.slice(0, 100);
-  $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '从早到晚 · 每页最多 100 次请求 · 输入摘要和执行结果，不保存模型回答'));
+  $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '从早到晚 · 每页最多 100 次请求 · 带轮次 ID 的请求显示本轮总数，不合并无 ID 请求'));
   if (!records.length) $('#record-detail').append(el('div', { class: 'empty' }, recordConfig?.enabled === false ? '保留期内没有请求记录。采集已关闭，可在「记录设置」中开启。' : '保留期内没有请求记录。'));
-  for (const record of visible) $('#record-detail').append(renderRecordEvent(record));
+  const summarizedTurns = new Set();
+  for (const record of visible) {
+    const turnKey = record.Thread + '\u0000' + record.Turn;
+    const summarizeTurn = record.Turn && record.TurnRequests && !summarizedTurns.has(turnKey);
+    if (summarizeTurn) summarizedTurns.add(turnKey);
+    $('#record-detail').append(renderRecordEvent(record, summarizeTurn));
+  }
   if (visible.length) {
     const last = visible.at(-1);
     timelineCursors[page + 1] = { Started: last.Started, ID: last.ID };
@@ -157,7 +163,7 @@ async function showTimeline(page) {
   pageButtons($('#detail-pages'), page, records.length > 100, showTimeline, '更早请求', '后续请求');
 }
 
-function renderRecordEvent(record) {
+function renderRecordEvent(record, summarizeTurn) {
   const row = el('article', { class: 'record-event', 'data-started': record.Started, 'data-id': record.ID });
   const header = el('div', { class: 'record-event-header' });
   header.append(el('time', { datetime: new Date(record.Started).toISOString() }, recordDate(record.Started)));
@@ -166,6 +172,7 @@ function renderRecordEvent(record) {
     button.onclick = guard(() => selectConversation({ Thread: record.Thread }));
     header.append(button);
   } else header.append(el('small', {}, '未归类请求'));
+  if (summarizeTurn) header.append(el('small', { class: 'record-turn-summary' }, '本轮共 ' + record.TurnRequests + ' 次请求 · ' + record.TurnFailures + ' 次失败/中断'));
   header.append(el('span', { class: 'record-' + record.Outcome }, recordLabels[record.Outcome] || '未知'));
   row.append(header, el('p', { class: 'record-prompt' }, record.Preview || recordKinds[record.Kind] || '无输入摘要'));
   const meta = [record.Status ? 'HTTP ' + record.Status : '无状态码', record.Duration + ' ms', record.Model, record.Account,

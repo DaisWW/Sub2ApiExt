@@ -70,13 +70,22 @@ test('the default user timeline keeps interleaved conversations in chronological
     if (path === 'records') return { days: 7, enabled: true };
     if (query.View === 'users') return [user(1)];
     if (query.View === 'conversations') return [];
-    return [record(1, 'a'), record(2, 'b'), record(3, 'a')];
+    return [
+      { ...record(1, 'a'), Turn: 'same', TurnRequests: 2, TurnFailures: 1 },
+      { ...record(2, 'b'), Turn: 'same', TurnRequests: 3, TurnFailures: 0 },
+      { ...record(3, 'a'), Turn: 'same', TurnRequests: 2, TurnFailures: 1 },
+      record(4, 'a'),
+    ];
   });
   await page.start();
   const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
-  assert.deepEqual(events.map((node) => node.attributes['data-id']), [1, 2, 3]);
+  assert.deepEqual(events.map((node) => node.attributes['data-id']), [1, 2, 3, 4]);
   assert.match(text(page.$('#record-title')), /用户1 #1.*全部对话/);
   assert.equal(calls.at(-1).Thread, undefined);
+  assert.match(text(events[0]), /本轮共 2 次请求 · 1 次失败\/中断/);
+  assert.match(text(events[1]), /本轮共 3 次请求 · 0 次失败\/中断/);
+  assert.doesNotMatch(text(events[2]), /本轮共/);
+  assert.doesNotMatch(text(events[3]), /本轮共/);
 });
 
 test('a delayed settings refresh cannot restore access after it is revoked', async () => {

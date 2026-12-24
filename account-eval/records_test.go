@@ -172,6 +172,86 @@ func TestRecordTimelineCursorAndUnknownThread(t *testing.T) {
 	}
 }
 
+func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := openRecords(ctx, dir+"/r.db", dir+"/r.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+
+	now := time.Now().UnixMilli()
+	const insert = `INSERT INTO requests(started,uid,username,key_id,key_name,thread,turn,kind,preview,model,account,tokens,cost,outcome,status,duration)
+ VALUES(?,7,'用户',2,'工作',?,?,'user',?,'gpt','渠道',2,0,?,200,1)`
+	entries := []struct {
+		thread, turn, preview, outcome string
+	}{
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a1", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a2", "failed"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a3", "interrupted"},
+		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "b1", "success"},
+		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "b2", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "other-turn", "a4", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "a5", "success"},
+	}
+	for _, entry := range entries {
+		if _, err := s.db.ExecContext(ctx, insert, now, entry.thread, entry.turn, entry.preview, entry.outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	items, err := s.timeline(ctx, 7, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string][2]int64{
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/same-turn":  {3, 2},
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/same-turn":  {2, 0},
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/other-turn": {1, 0},
+	}
+	seen := map[string]bool{}
+	for _, item := range items {
+		if item.Turn == "" {
+			if item.TurnRequests != 0 || item.TurnFailures != 0 {
+				t.Fatalf("request without turn was grouped: %+v", item)
+			}
+			continue
+		}
+		key := item.Thread + "/" + item.Turn
+		if got := [2]int64{item.TurnRequests, item.TurnFailures}; got != want[key] {
+			t.Errorf("%s counts = %v, want %v", key, got, want[key])
+		}
+		seen[key] = true
+	}
+	for key := range want {
+		if !seen[key] {
+			t.Errorf("missing turn group: %s", key)
+		}
+	}
+
+	thread := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	items, err = s.timeline(ctx, 7, &thread, nil)
+	if err != nil || len(items) != 2 || items[0].TurnRequests != 2 || items[0].TurnFailures != 0 {
+		t.Fatalf("selected conversation counts were mixed: %+v %v", items, err)
+	}
+
+	for i := 0; i < 105; i++ {
+		if _, err := s.db.ExecContext(ctx, insert, now+1000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "many-turn", fmt.Sprint(i), "success"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err = s.timeline(ctx, 7, nil, nil)
+	if err != nil || len(items) != 101 || items[99].Turn != "many-turn" || items[99].TurnRequests != 105 {
+		t.Fatalf("first page did not include the full turn total: %+v %v", items, err)
+	}
+	after := recordCursor{Started: items[99].Started, ID: items[99].ID}
+	items, err = s.timeline(ctx, 7, nil, &after)
+	if err != nil || len(items) != 12 || items[0].Turn != "many-turn" || items[0].TurnRequests != 105 {
+		t.Fatalf("later page did not include the full turn total: %+v %v", items, err)
+	}
+}
+
 func TestRecordAdmin(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role := "user"

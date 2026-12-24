@@ -23,10 +23,11 @@ type recordCursor struct {
 }
 
 type requestDetail struct {
-	ID, Started, Duration, KeyID, Tokens                    int64
-	Status                                                  int
-	Cost                                                    float64
-	Kind, Preview, Model, Account, KeyName, Outcome, Thread string
+	ID, Started, Duration, KeyID, Tokens                          int64
+	TurnRequests, TurnFailures                                    int64
+	Status                                                        int
+	Cost                                                          float64
+	Kind, Preview, Model, Account, KeyName, Outcome, Thread, Turn string
 }
 
 func (s *Server) recordSettings(w http.ResponseWriter, r *http.Request) {
@@ -156,8 +157,9 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]
 }
 
 func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]requestDetail, error) {
+	cutoff := s.settings.Load().cutoff()
 	where := "uid=? AND started>=?"
-	args := []any{uid, s.settings.Load().cutoff()}
+	args := []any{uid, cutoff}
 	if thread != nil {
 		where += " AND thread=?"
 		args = append(args, *thread)
@@ -166,7 +168,7 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 		where += " AND (started,id)>(?,?)"
 		args = append(args, after.Started, after.ID)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,started,duration,key_id,key_name,tokens,cost,status,kind,preview,model,account,outcome,thread
+	rows, err := s.db.QueryContext(ctx, `SELECT id,started,duration,key_id,key_name,tokens,cost,status,kind,preview,model,account,outcome,thread,turn
  FROM requests WHERE `+where+` ORDER BY started,id LIMIT 101`, args...)
 	if err != nil {
 		return nil, err
@@ -175,10 +177,64 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 	items := []requestDetail{}
 	for rows.Next() {
 		var v requestDetail
-		if err := rows.Scan(&v.ID, &v.Started, &v.Duration, &v.KeyID, &v.KeyName, &v.Tokens, &v.Cost, &v.Status, &v.Kind, &v.Preview, &v.Model, &v.Account, &v.Outcome, &v.Thread); err != nil {
+		if err := rows.Scan(&v.ID, &v.Started, &v.Duration, &v.KeyID, &v.KeyName, &v.Tokens, &v.Cost, &v.Status, &v.Kind, &v.Preview, &v.Model, &v.Account, &v.Outcome, &v.Thread, &v.Turn); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	type turnKey struct{ thread, turn string }
+	turns := map[turnKey]struct{}{}
+	for _, item := range items {
+		if item.Turn != "" {
+			turns[turnKey{thread: item.Thread, turn: item.Turn}] = struct{}{}
+		}
+	}
+	if len(turns) == 0 {
+		return items, nil
+	}
+	placeholders := make([]string, 0, len(turns))
+	countsArgs := []any{uid, cutoff}
+	if thread != nil {
+		countsArgs = append(countsArgs, *thread)
+	}
+	for turn := range turns {
+		placeholders = append(placeholders, "(thread=? AND turn=?)")
+		countsArgs = append(countsArgs, turn.thread, turn.turn)
+	}
+	countQuery := `SELECT thread,turn,count(*),sum(outcome IN ('failed','interrupted'))
+ FROM requests WHERE uid=? AND started>=?`
+	if thread != nil {
+		countQuery += " AND thread=?"
+	}
+	countQuery += " AND (" + strings.Join(placeholders, " OR ") + ") GROUP BY thread,turn"
+	counts, err := s.db.QueryContext(ctx, countQuery, countsArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer counts.Close()
+	type turnCount struct{ requests, failures int64 }
+	byTurn := make(map[turnKey]turnCount, len(turns))
+	for counts.Next() {
+		var turn turnKey
+		var count, failures int64
+		if err := counts.Scan(&turn.thread, &turn.turn, &count, &failures); err != nil {
+			return nil, err
+		}
+		byTurn[turn] = turnCount{requests: count, failures: failures}
+	}
+	if err := counts.Err(); err != nil {
+		return nil, err
+	}
+	for i := range items {
+		if count, ok := byTurn[turnKey{thread: items[i].Thread, turn: items[i].Turn}]; ok {
+			items[i].TurnRequests, items[i].TurnFailures = count.requests, count.failures
+		}
+	}
+	return items, nil
 }
