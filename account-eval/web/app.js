@@ -20,7 +20,15 @@ async function api(path, options = {}) {
   const token = localStorage.getItem('auth_token') || '';
   const response = await fetch(`api/${path}`, { ...options, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...options.headers }, cache: 'no-store' });
   const body = await response.json().catch(() => ({}));
-  if (!response.ok) { if (response.status === 401 || response.status === 403) { $('#login').hidden = false; $('#workbench').hidden = true; } throw Object.assign(new Error(body.error || `请求失败 (${response.status})`), {status: response.status}); }
+  if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      $('#login').hidden = false;
+      $('#workbench').hidden = true;
+      $('[data-tab="records"]').hidden = true;
+      clearRecords();
+    }
+    throw Object.assign(new Error(body.error || `请求失败 (${response.status})`), {status: response.status});
+  }
   return body;
 }
 const pendingOperations = new Map();
@@ -43,6 +51,7 @@ function guard(fn) { return async (...args) => { try { await fn(...args); } catc
 function tab(name) {
   state.tab = name; document.querySelectorAll('.tab').forEach((n) => n.classList.toggle('active', n.id === name)); document.querySelectorAll('[data-tab]').forEach((n) => n.classList.toggle('active', n.dataset.tab === name));
   $('#run-detail').hidden = true;
+  if (name === 'records') return guard(openRecords)();
   if (name === 'compose' || name === 'history') {
     $(`#${name === 'compose' ? 'live' : 'history'}-detail`).append($('#run-detail'));
     const id = state.selectedRuns[name];
@@ -383,8 +392,20 @@ function fillCatalogFilters() {
   for (const [id, value] of Object.entries(previous)) { const select = $(`#${id}`); select.value = [...select.options].some((o) => o.value === value) ? value : ''; }
 }
 async function boot() {
-  const [catalog, suites] = await Promise.all([api('catalog'), api('suites')]); state.accounts = catalog.accounts; state.groups = catalog.groups; state.suites = suites;
-  $('#login').hidden = true; $('#workbench').hidden = false; fillCatalogFilters();
+  const results = await Promise.allSettled([api('catalog'), api('suites')]);
+  const denied = results.find((r) => r.status === 'rejected' && [401, 403].includes(r.reason.status));
+  if (denied) throw denied.reason;
+  // Each successful API response has already passed the administrator check.
+  if (results.every((r) => r.status === 'rejected')) await api('records');
+  $('#login').hidden = true;
+  $('#workbench').hidden = false;
+  $('[data-tab="records"]').hidden = false;
+  if (state.tab === 'records' || location.hash === '#records') await tab('records');
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  const [catalog, suites] = results.map((r) => r.value);
+  state.accounts = catalog.accounts; state.groups = catalog.groups; state.suites = suites;
+  fillCatalogFilters();
   editSuite(suites[0] || blankSuite()); renderAccounts(); renderModels();
   $('#concurrency').value = savedSettings.concurrency || 4; $('#timeout').value = savedSettings.timeout_seconds || 1200; $('#max-tokens').value = savedSettings.max_tokens || 0;
   await refreshRuns();
@@ -463,5 +484,5 @@ $('#icon-file').onchange = guard(async () => { const file = $('#icon-file').file
 $('#reset-icon').onclick = async () => { state.icon = await (await fetch('icon.svg')).text(); $('#icon-preview').src = 'icon.svg'; $('#icon-file').value = ''; };
 $('#install-menu').onclick = guard(async () => { await api('menu', { method: 'POST', body: JSON.stringify({ label: $('#menu-label').value, url: $('#menu-url').value, icon_svg: state.icon }) }); notice('管理员入口已保存，刷新主站侧栏即可看到'); });
 $('#reconnect').onclick = guard(boot);
-boot().catch((error) => notice(error.message, true));
+document.addEventListener('DOMContentLoaded', guard(boot));
 setInterval(() => { if (!document.hidden && !$('#workbench').hidden && !state.busy && !state.retrying && ['compose', 'history'].includes(state.tab) && state.runs.some(isActiveRun)) refreshRuns(true).catch((error) => notice(error.message, true)); }, 2500);

@@ -51,6 +51,16 @@ Responses、Chat Completions、Messages 流必须收到有效完成事件；HTTP
 
 HTML 回答保留原文，预览使用仅允许脚本的 opaque-origin sandbox；禁止同源权限、联网、表单、弹窗及顶层跳转。生成页面不能读取主站登录凭据。外部脚本/图片的作品可能需要下载后自行查看。
 
+## 请求记录
+
+管理员打开主站侧栏的「账户测评」，在页面顶部选择「请求记录 → 记录设置」。也可以从同一主站域名直接访问 `/account-eval/#records`。首次安装默认关闭，保留期默认 7 天，可改为 1–90 天。请在启用前告知使用者记录范围。查询和设置都验证主站管理员身份，访问日志只记管理员 ID 和操作方法。关闭后停止采集，已有记录仍按保留期清理。缩短保留期后旧数据立即从查询隐藏，后台分批删除，无法恢复。设置和记录存放在测评持久卷的独立 `requests.db`，无需重启。
+
+只处理经过门禁的 HTTP POST `/responses`、`/chat/completions` 和 `/messages`，含 `/v1` 前缀版本。网关在转发时复制有限的输入，后台解析普通 JSON、gzip 和 zstd。每条最多保留最后一个用户文本片段的前 200 字，命中凭据特征时整段隐藏。规则无法识别所有敏感内容。历史对话、工具输出和模型回答不写入记录。请求或解压内容超过 2 MiB、四个缓冲均忙时跳过摘要。队列或存储异常可能漏记，页面显示漏记计数。
+
+请求结束后通过私有卷 `sub2api-request-link` 中的 Unix 套接字发送记录。测评服务用主站响应中的 `X-Client-Request-ID` 批量只读关联用量及错误日志。未匹配时下一批补查一次。归属冲突或无法确认时隐藏输入和对话标识。按用户和客户端会话标识分组，缺少标识时逐条展示。同页内相邻的同轮请求会折叠，缺少轮次标识时按相邻工具请求近似归类。共享账号或客户端复用会话标识时无法区分实际操作人或窗口。
+
+流式响应收到完整结束事件才记为成功。非流式响应结合 HTTP 状态和可识别的 JSON 错误判断。网关仅检查每行或普通响应的前 1024 字节及结尾，超长、压缩或非标准响应可能无法识别内部错误。成功仅表示观察到请求完成。
+
 ## 部署
 
 Windows 新机器只需先安装并启动 Docker Desktop，然后运行根目录 `一键部署.bat`；主栈、网络、数据库、镜像、运行配置和持久化数据卷都由综合流程初始化。独立更新使用 `account-eval\deploy.bat`，要求 ProgramData 主栈与 policy-gateway 已运行。升级主服务的原有确认和备份流程保留。
@@ -68,10 +78,10 @@ Windows 新机器只需先安装并启动 Docker Desktop，然后运行根目录
 ```powershell
 go test ./...
 node --check web/app.js
-node --test model_selection_test.mjs history_test.mjs
+node --test model_selection_test.mjs history_test.mjs records_test.mjs
 # 指向独立测试 PostgreSQL，禁止使用生产连接
 $env:EVAL_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/account_eval_test?sslmode=disable'
-go test -run TestSourceReadOnlyCatalogAndProxy -v
+go test -run 'TestSourceReadOnlyCatalogAndProxy|TestRequestOwnerJoin' -v
 ```
 
 Go 测试覆盖完成/截断事件、管理员权限、菜单合并、SVG 校验、题组快照、账户去重、批次/账户调度、取消、重启保留和凭据不序列化。浏览器验证可选运行 `EVAL_BROWSER_ADDR=127.0.0.1:8091` 下的 `TestWorkbenchBrowserFixture`；它只编入测试，使用模拟数据和响应，不进入正式服务。

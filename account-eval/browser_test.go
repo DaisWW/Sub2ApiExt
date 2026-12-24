@@ -75,7 +75,14 @@ func TestWorkbenchBrowserFixture(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- e.loop(ctx) }()
 	defer func() { cancel(); <-done }()
-	h := (&Server{store: s, source: browserSource{}, engine: e, gateway: &Gateway{base: up.URL, client: up.Client()}}).handler()
+	dir := t.TempDir()
+	records, err := openRecords(ctx, dir+"/requests.db", dir+"/requests.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer records.close()
+	seedConversations(t, records)
+	h := (&Server{records: records, store: s, source: browserSource{}, engine: e, gateway: &Gateway{base: up.URL, client: up.Client()}}).handler()
 	mux := http.NewServeMux()
 	mux.Handle("/", h)
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
