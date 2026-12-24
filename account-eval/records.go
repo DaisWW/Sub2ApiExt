@@ -19,14 +19,19 @@ import (
 
 type requestLog struct {
 	db, pg            *sql.DB
-	mu                sync.Mutex
-	acceptFrom        int64 // guarded by mu, rejects late uploads after re-enabling
-	days              atomic.Int64
-	enabled           atomic.Bool
+	mu                sync.Mutex // serialize configuration changes with SQLite writes
+	settings          atomic.Pointer[recordSettings]
 	seen              atomic.Int64
 	lost, gatewayLost atomic.Uint64
 	stop              context.CancelFunc
-	done              chan struct{}
+	workers           sync.WaitGroup
+}
+
+// Published as one immutable snapshot so readers cannot mix settings from two saves.
+type recordSettings struct {
+	enabled    bool
+	days       int64
+	acceptFrom int64 // reject uploads started before re-enabling
 }
 
 type incomingRecord struct {
@@ -65,34 +70,45 @@ func openRecords(ctx context.Context, path, socket string, pg *sql.DB) (*request
 		db.Close()
 		return nil, err
 	}
-	var enabled bool
-	var days int64
-	if err = db.QueryRowContext(ctx, "SELECT enabled,days FROM settings WHERE id=1").Scan(&enabled, &days); err != nil {
+	var cfg recordSettings
+	if err = db.QueryRowContext(ctx, "SELECT enabled,days FROM settings WHERE id=1").Scan(&cfg.enabled, &cfg.days); err != nil {
 		db.Close()
 		return nil, err
 	}
 	loop, cancel := context.WithCancel(ctx)
-	s := &requestLog{db: db, pg: pg, stop: cancel, done: make(chan struct{})}
-	s.days.Store(days)
-	s.enabled.Store(enabled)
-	go s.run(loop, socket)
+	s := &requestLog{db: db, pg: pg, stop: cancel}
+	s.settings.Store(&cfg)
+	queue := make(chan incomingRecord, 256)
+	s.workers.Add(2)
+	go func() { defer s.workers.Done(); s.receive(loop, socket, queue) }()
+	go func() { defer s.workers.Done(); s.consume(loop, queue) }()
 	return s, nil
 }
 
-func (s *requestLog) close() { s.stop(); <-s.done; s.db.Close() }
-
-func (s *requestLog) cutoff() int64 {
-	return time.Now().Add(-time.Duration(s.days.Load()) * 24 * time.Hour).UnixMilli()
+func (s *requestLog) close() {
+	s.stop()
+	s.workers.Wait()
+	s.db.Close()
 }
+
+func (cfg recordSettings) cutoff() int64 {
+	return time.Now().Add(-time.Duration(cfg.days) * 24 * time.Hour).UnixMilli()
+}
+
+var errRecordSettings = errors.New("请选择记录开关和 1 至 90 天的保留期")
 
 func (s *requestLog) configure(ctx context.Context, enabled bool, days int64) error {
 	if days < 1 || days > 90 {
-		return errors.New("保留天数必须在 1 到 90 之间")
+		return errRecordSettings
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	current := s.settings.Load()
+	if current.days == days && current.enabled == enabled {
+		return nil
+	}
 	// An extension must not make rows awaiting the next purge visible again.
-	if days > s.days.Load() {
+	if days > current.days {
 		if err := s.purge(ctx); err != nil {
 			return err
 		}
@@ -100,17 +116,18 @@ func (s *requestLog) configure(ctx context.Context, enabled bool, days int64) er
 	if _, err := s.db.ExecContext(ctx, "UPDATE settings SET enabled=?,days=? WHERE id=1", enabled, days); err != nil {
 		return err
 	}
-	if enabled && !s.enabled.Load() {
-		s.acceptFrom = time.Now().UnixMilli()
+	next := recordSettings{enabled: enabled, days: days, acceptFrom: current.acceptFrom}
+	if enabled && !current.enabled {
+		next.acceptFrom = time.Now().UnixMilli()
 	}
-	s.days.Store(days)
-	s.enabled.Store(enabled)
+	s.settings.Store(&next)
 	return nil
 }
 
 func (s *requestLog) purge(ctx context.Context) error {
+	cutoff := s.settings.Load().cutoff()
 	for ctx.Err() == nil {
-		res, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE started<? LIMIT 1000)", s.cutoff())
+		res, err := s.db.ExecContext(ctx, "DELETE FROM requests WHERE id IN (SELECT id FROM requests WHERE started<? LIMIT 1000)", cutoff)
 		if err != nil {
 			return err
 		}
@@ -124,8 +141,7 @@ func (s *requestLog) purge(ctx context.Context) error {
 
 // Only the two service containers mount this socket directory. No ingestion
 // endpoint is exposed through HTTP. Removing the socket also stops sampling.
-func (s *requestLog) run(ctx context.Context, recordSocket string) {
-	defer close(s.done)
+func (s *requestLog) receive(ctx context.Context, recordSocket string, queue chan<- incomingRecord) {
 	var conn *net.UnixConn
 	stop := func() {
 		if conn != nil {
@@ -137,13 +153,11 @@ func (s *requestLog) run(ctx context.Context, recordSocket string) {
 	}
 	stop()
 	defer stop()
-	queue := make(chan incomingRecord, 256)
-	done := make(chan struct{})
-	go func() { defer close(done); s.consume(ctx, queue) }()
-	defer func() { <-done }()
 	var lastWarn time.Time
+	var buf [4096]byte
 	for ctx.Err() == nil {
-		if s.enabled.Load() && conn == nil {
+		enabled := s.settings.Load().enabled
+		if enabled && conn == nil {
 			var err error
 			conn, err = net.ListenUnixgram("unixgram", &net.UnixAddr{Name: recordSocket, Net: "unixgram"})
 			if err != nil && time.Since(lastWarn) > time.Minute {
@@ -151,7 +165,7 @@ func (s *requestLog) run(ctx context.Context, recordSocket string) {
 				lastWarn = time.Now()
 			}
 		}
-		if !s.enabled.Load() || conn == nil {
+		if !enabled || conn == nil {
 			if conn != nil {
 				stop()
 			}
@@ -162,7 +176,6 @@ func (s *requestLog) run(ctx context.Context, recordSocket string) {
 				continue
 			}
 		}
-		var buf [4096]byte
 		conn.SetReadDeadline(time.Now().Add(time.Second))
 		n, _, err := conn.ReadFromUnix(buf[:])
 		if err != nil {
@@ -171,7 +184,7 @@ func (s *requestLog) run(ctx context.Context, recordSocket string) {
 			}
 			continue
 		}
-		if !s.enabled.Load() {
+		if !s.settings.Load().enabled {
 			continue
 		}
 		var row incomingRecord
@@ -183,6 +196,7 @@ func (s *requestLog) run(ctx context.Context, recordSocket string) {
 		if row.Outcome == "" {
 			continue
 		}
+		row.sanitize()
 		select {
 		case queue <- row:
 		default:
@@ -205,8 +219,9 @@ func (s *requestLog) consume(ctx context.Context, queue <-chan incomingRecord) {
 			return
 		case <-tick.C:
 		}
-		if time.Now().After(nextPurge) || lastDays != s.days.Load() {
-			lastDays = s.days.Load()
+		cfg := s.settings.Load()
+		if time.Now().After(nextPurge) || lastDays != cfg.days {
+			lastDays = cfg.days
 			nextPurge = time.Now().Add(10 * time.Minute)
 			if s.purge(ctx) != nil && ctx.Err() == nil {
 				log.Print("请求记录清理失败")
@@ -218,13 +233,9 @@ func (s *requestLog) consume(ctx context.Context, queue <-chan incomingRecord) {
 		}
 		// Delay correlation until Sub2API's asynchronous usage writer has run.
 		if len(pending) > 0 {
-			var retry []incomingRecord
-			if s.enabled.Load() {
-				var err error
-				retry, err = s.save(ctx, pending)
-				if err != nil {
-					s.lost.Add(uint64(len(pending)))
-				}
+			retry, err := s.save(ctx, pending)
+			if err != nil {
+				s.lost.Add(uint64(len(pending)))
 			}
 			clear(pending[len(retry):])
 			pending = pending[:len(retry)]
@@ -236,7 +247,20 @@ func (s *requestLog) consume(ctx context.Context, queue <-chan incomingRecord) {
 }
 
 var recordID = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
-var recordHash = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+func (r *incomingRecord) sanitize() {
+	if !recordID.MatchString(r.ID) {
+		r.ID = ""
+	}
+	if !validID.MatchString(r.Thread) {
+		r.Thread, r.Turn = "", ""
+	} else if !validID.MatchString(r.Turn) {
+		r.Turn = ""
+	}
+	if r.Kind != "user" || utf8.RuneCountInString(r.Preview) > 200 {
+		r.Preview = ""
+	}
+}
 
 func (s *requestLog) owners(ctx context.Context, ids []string) (map[string]requestOwner, error) {
 	out := map[string]requestOwner{}
@@ -278,13 +302,15 @@ func (s *requestLog) owners(ctx context.Context, ids []string) (map[string]reque
 	return out, rows.Err()
 }
 
+// save compacts records awaiting one more lookup into the front of batch.
 func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomingRecord, error) {
-	var ids []string
+	if !s.settings.Load().enabled {
+		return nil, nil
+	}
+	ids := make([]string, 0, len(batch))
 	for i := range batch {
-		if recordID.MatchString(batch[i].ID) {
-			ids = append(ids, batch[i].ID)
-		} else {
-			batch[i].ID = ""
+		if id := batch[i].ID; id != "" {
+			ids = append(ids, id)
 		}
 	}
 	users, err := s.owners(ctx, ids)
@@ -293,10 +319,12 @@ func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomi
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.enabled.Load() {
+	// The administrator can disable sampling while the owner lookup is in flight.
+	cfg := s.settings.Load()
+	if !cfg.enabled {
 		return nil, nil
 	}
-	cutoff, latest := max(s.acceptFrom, s.cutoff()), time.Now().Add(time.Minute).UnixMilli()
+	cutoff, latest := max(cfg.acceptFrom, cfg.cutoff()), time.Now().Add(time.Minute).UnixMilli()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -319,18 +347,7 @@ func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomi
 				retry = append(retry, r)
 				continue
 			}
-			r.Preview = ""
-			r.Thread = ""
-			r.Kind = "unassigned"
-		}
-		if !recordHash.MatchString(r.Thread) {
-			r.Thread = ""
-		}
-		if r.Thread == "" || !recordHash.MatchString(r.Turn) {
-			r.Turn = ""
-		}
-		if r.Kind != "user" || utf8.RuneCountInString(r.Preview) > 200 {
-			r.Preview = ""
+			r.Preview, r.Thread, r.Turn, r.Kind = "", "", "", "unassigned"
 		}
 		if _, err := stmt.ExecContext(ctx, r.Started, r.ID, u.user, u.name, u.key, u.keyName, r.Thread, r.Turn, r.Kind, r.Preview, u.model, u.account, u.tokens, u.cost, r.Outcome, r.Status, r.Duration); err != nil {
 			return nil, err

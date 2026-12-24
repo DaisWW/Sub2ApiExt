@@ -45,7 +45,7 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 		return s
 	}
 	s := open()
-	if s.enabled.Load() || s.days.Load() != 7 {
+	if cfg := s.settings.Load(); cfg.enabled || cfg.days != 7 {
 		t.Fatal("unsafe initial settings")
 	}
 	seedConversations(t, s)
@@ -56,7 +56,7 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	if groups[0].Preview != "先只改缓存，别动数据库" {
 		t.Errorf("search returned unrelated preview %q", groups[0].Preview)
 	}
-	items, err := s.timeline(ctx, recordFilter{UID: &groups[0].UID, Thread: groups[0].Thread})
+	items, err := s.timeline(ctx, groups[0].UID, groups[0].Thread, 0)
 	if err != nil || len(items) != 4 || items[0].Preview != "再测一下冷启动" || items[2].Kind != "continuation" {
 		t.Fatalf("thread isolation: %+v %v", items, err)
 	}
@@ -69,7 +69,7 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	s.close()
 	s = open()
 	defer s.close()
-	if !s.enabled.Load() || s.days.Load() != 2 {
+	if cfg := s.settings.Load(); !cfg.enabled || cfg.days != 2 {
 		t.Fatal("settings lost")
 	}
 	if _, err = s.db.ExecContext(ctx, "UPDATE requests SET started=? WHERE uid=2", time.Now().Add(-49*time.Hour).UnixMilli()); err != nil {
@@ -127,8 +127,12 @@ func TestRecordAdmin(t *testing.T) {
 		{"GET", "", "user-test", "", 403},
 		{"PUT", "", "user-test", `{"enabled":true,"days":5}`, 403},
 		{"POST", "/search", "user-test", "{}", 403},
+		{"PUT", "", "admin-test", `{"days":5}`, 400},
+		{"PUT", "", "admin-test", `{"enabled":true,"days":0}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":true,"days":91}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":false,"days":12}`, 200},
+		{"POST", "/search", "admin-test", `{"Thread":"bad","UID":1}`, 400},
+		{"POST", "/search", "admin-test", `{"User":"#1","Keyword":"缓存"}`, 200},
 		{"POST", "/search", "admin-test", "{}", 200},
 	} {
 		r := httptest.NewRequest(tc.method, "/account-eval/api/records"+tc.path, strings.NewReader(tc.body))
@@ -234,7 +238,7 @@ func TestRequestOwnerJoin(t *testing.T) {
 		if g.Count != want || (g.UID == 0 && (g.Preview != "" || g.Thread != "")) || (g.UID > 0 && g.Preview != "synthetic") {
 			t.Fatalf("unsafe grouping: %+v", g)
 		}
-		items, err := s.timeline(ctx, recordFilter{UID: &g.UID, Thread: g.Thread})
+		items, err := s.timeline(ctx, g.UID, g.Thread, 0)
 		if err != nil || int64(len(items)) != want || g.UID == 1 && (items[0].Tokens != 23 || items[0].Model != "gpt") || g.UID == 2 && items[0].KeyName != "two" {
 			t.Fatalf("lookup: %+v %v", items, err)
 		}

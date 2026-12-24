@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -193,8 +192,6 @@ func (s *Server) handler() http.Handler {
 		root.ServeHTTP(w, r)
 	})
 }
-
-var validID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func (s *Server) saveSuite(w http.ResponseWriter, r *http.Request) {
 	var v Suite

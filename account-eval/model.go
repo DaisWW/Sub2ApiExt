@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -101,6 +102,8 @@ type Result struct {
 	OutTokens    int64              `json:"output_tokens"`
 	Mark         string             `json:"mark"`
 }
+
+var validID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 func newID() string {
 	var b [16]byte
