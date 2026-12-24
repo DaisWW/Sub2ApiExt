@@ -185,62 +185,80 @@ func (g *Gateway) menu(ctx context.Context, headers http.Header, desired Menu) (
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/account-eval/" {
 		return Menu{}, fmt.Errorf("入口地址必须是主站的 http(s) 地址加 /account-eval/")
 	}
-	var settings struct {
-		Items []json.RawMessage `json:"custom_menu_items"`
-	}
+	var settings menuSettings
 	if err := g.call(ctx, http.MethodGet, "/api/v1/admin/settings", nil, headers, &settings); err != nil {
 		return Menu{}, err
 	}
-	var old Menu
+	desired.ID = "account-eval"
+	eval, err := settings.upsertAdminMenu(desired, "账户测评", "web/icon.svg")
+	if err != nil {
+		return Menu{}, err
+	}
+	records := Menu{ID: "request-records", URL: u.JoinPath("records.html").String()}
+	if _, err := settings.upsertAdminMenu(records, "请求记录", "web/records.svg"); err != nil {
+		return Menu{}, err
+	}
+	if err := g.call(ctx, http.MethodPut, "/api/v1/admin/settings", settings, headers, nil); err != nil {
+		return Menu{}, err
+	}
+	return eval, nil
+}
+
+type menuSettings struct {
+	Items []json.RawMessage `json:"custom_menu_items"`
+}
+
+func (s *menuSettings) upsertAdminMenu(item Menu, label, iconPath string) (Menu, error) {
 	index := -1
-	for i, b := range settings.Items {
-		var m Menu
-		if err := json.Unmarshal(b, &m); err != nil {
+	nextOrder := 1
+	for i, raw := range s.Items {
+		var old Menu
+		if err := json.Unmarshal(raw, &old); err != nil {
 			return Menu{}, fmt.Errorf("现有菜单格式无效")
 		}
-		if m.ID == "account-eval" {
-			old = m
+		if old.ID == item.ID {
 			index = i
+			item.SortOrder = old.SortOrder
+			if item.Label == "" {
+				item.Label = old.Label
+			}
+			if item.Icon == "" {
+				item.Icon = old.Icon
+			}
 			break
 		}
+		nextOrder = max(nextOrder, old.SortOrder+1)
 	}
-	if desired.Icon == "" {
-		desired.Icon = old.Icon
-		if desired.Icon == "" {
-			b, _ := assets.ReadFile("web/icon.svg")
-			desired.Icon = string(b)
-		}
+	if item.Label == "" {
+		item.Label = label
 	}
-	desired.Icon, err = cleanSVG(desired.Icon)
-	if err != nil {
-		return Menu{}, err
-	}
-	if desired.Label == "" {
-		desired.Label = old.Label
-		if desired.Label == "" {
-			desired.Label = "账户测评"
-		}
-	}
-	if len(desired.Label) > 50 {
+	if len(item.Label) > 50 {
 		return Menu{}, fmt.Errorf("入口名称最多 50 字节")
 	}
-	desired.ID = "account-eval"
-	desired.Visibility = "admin"
-	desired.SortOrder = old.SortOrder
-	if index < 0 {
-		desired.SortOrder = len(settings.Items) + 1
+	if item.Icon == "" {
+		icon, err := assets.ReadFile(iconPath)
+		if err != nil {
+			return Menu{}, err
+		}
+		item.Icon = string(icon)
 	}
-	data, err := json.Marshal(desired)
+	icon, err := cleanSVG(item.Icon)
+	if err != nil {
+		return Menu{}, err
+	}
+	item.Icon = icon
+	item.Visibility = "admin"
+	if index < 0 {
+		item.SortOrder = nextOrder
+	}
+	data, err := json.Marshal(item)
 	if err != nil {
 		return Menu{}, err
 	}
 	if index < 0 {
-		settings.Items = append(settings.Items, data)
+		s.Items = append(s.Items, data)
 	} else {
-		settings.Items[index] = data
+		s.Items[index] = data
 	}
-	if err := g.call(ctx, http.MethodPut, "/api/v1/admin/settings", map[string]any{"custom_menu_items": settings.Items}, headers, nil); err != nil {
-		return Menu{}, err
-	}
-	return desired, nil
+	return item, nil
 }

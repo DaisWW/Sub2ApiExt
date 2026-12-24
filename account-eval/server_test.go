@@ -156,16 +156,29 @@ func TestSVGAndIdempotentAdminMenuPreservesOtherSettings(t *testing.T) {
 	defer up.Close()
 	g := &Gateway{base: up.URL, client: up.Client()}
 	headers := http.Header{"X-Api-Key": []string{"internal-only"}}
-	for i := 0; i < 2; i++ {
-		m, err := g.menu(context.Background(), headers, Menu{URL: "https://site.example/account-eval/"})
+	const base = "https://site.example/account-eval/"
+	custom := `<svg viewBox="0 0 24 24"><path d="M3 3h8"></path></svg>`
+	for _, desired := range []Menu{{URL: base, Label: "自定义测评", Icon: custom}, {URL: base}} {
+		m, err := g.menu(context.Background(), headers, desired)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if m.Visibility != "admin" || m.ID != "account-eval" {
+		if m.Visibility != "admin" || m.ID != "account-eval" || m.Label != "自定义测评" || m.Icon != custom || m.URL != base {
 			t.Fatalf("menu: %+v", m)
 		}
 	}
-	if len(menus) != 2 || !strings.Contains(string(menus[0]), `"future_field":"keep"`) {
-		t.Fatalf("existing menu overwritten: %s", menus)
+	if len(menus) != 3 || !strings.Contains(string(menus[0]), `"future_field":"keep"`) {
+		t.Fatalf("existing menu overwritten or duplicate entries: %s", menus)
+	}
+	var eval, records Menu
+	if err := json.Unmarshal(menus[1], &eval); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(menus[2], &records); err != nil {
+		t.Fatal(err)
+	}
+	if records.ID != "request-records" || records.Visibility != "admin" || records.Label != "请求记录" ||
+		records.URL != base+"records.html" || records.Icon == "" || records.Icon == eval.Icon || records.SortOrder <= eval.SortOrder {
+		t.Fatalf("records menu: %+v", records)
 	}
 }

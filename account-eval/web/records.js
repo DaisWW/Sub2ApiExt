@@ -18,6 +18,7 @@ async function loadRecordSettings(options) {
   const version = ++settingsVersion;
   const cfg = await api('records', options);
   if (version !== settingsVersion) return false;
+  setAccess(true);
   recordConfig = cfg;
   $('#record-enabled').checked = cfg.enabled;
   $('#record-days').value = cfg.days;
@@ -144,4 +145,8 @@ $('#record-filters').onsubmit = guard(async (e) => {
   await searchRecords(0);
 });
 $('#record-filters').onreset = guard(async () => { recordQuery = {}; await searchRecords(0); });
-$('#record-refresh').onclick = guard(openRecords);
+document.addEventListener('accessdenied', clearRecords);
+const refreshRecords = guard(openRecords);
+$('#record-refresh').onclick = refreshRecords;
+$('#reconnect').onclick = refreshRecords;
+document.addEventListener('DOMContentLoaded', refreshRecords);

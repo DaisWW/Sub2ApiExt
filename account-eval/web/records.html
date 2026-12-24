@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0c131e"><title>请求记录</title><link rel="stylesheet" href="styles.css"><script src="shared.js" defer></script><script src="records.js" defer></script></head>
+<body>
+<header class="topbar"><div class="brand"><span class="brand-mark"><img src="records.svg" alt="" width="24" height="24"></span><div><h1>请求记录</h1><small class="brand-subtitle">Sub2API</small></div></div><span class="admin-pill">管理员</span></header>
+<main>
+<div id="notice" role="status" hidden></div>
+<section id="login" class="panel" hidden><h2>暂时无法查看请求记录</h2><p>请使用主站管理员账户登录后重试。</p><a href="/login" target="_top">前往主站登录</a><button id="reconnect">重新连接</button></section>
+<div id="workbench" hidden>
+  <div class="workspace-intro"><div><h2>用户请求</h2><p id="record-status" role="status">正在读取记录设置…</p></div>
+    <div class="row"><button id="record-refresh">刷新</button><button id="record-config" aria-expanded="false" aria-controls="record-settings">记录设置</button></div>
+  </div>
+  <form id="record-settings" class="panel" hidden>
+    <div class="row"><label class="record-switch"><input type="checkbox" id="record-enabled">记录用户输入和请求结果</label>
+      <label>保留天数（1–90）<input id="record-days" type="number" min="1" max="90" required></label><button class="primary">保存设置</button>
+    </div>
+    <p class="hint">请先告知使用者。每次最多保留 200 字，识别到凭据时隐藏整条输入。关闭后停止采集，已有记录按保留期自动清理。仅管理员可查看。</p>
+  </form>
+  <form class="panel" id="record-filters" autocomplete="off">
+    <label>用户<input name="User" placeholder="名称或 ID"></label><label>输入内容<input name="Keyword" placeholder="搜索提问" maxlength="200"></label>
+    <label>模型<input name="Model" placeholder="全部模型"></label><label>结果<select name="Outcome"><option value="">全部结果</option><option value="success">成功</option><option value="failed">失败</option><option value="interrupted">中断</option><option value="unknown">未知</option></select></label>
+    <label>开始日期<input name="from" type="date"></label><label>结束日期<input name="to" type="date"></label>
+    <div class="row"><button class="primary">筛选</button><button type="reset">重置</button></div>
+  </form>
+  <div class="record-columns">
+    <aside class="panel"><div class="heading"><h2>用户与对话</h2><small>最近活跃优先</small></div><div id="record-list"></div><div id="record-pages" class="row"></div></aside>
+    <div class="panel"><div id="record-title" class="heading"></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></div>
+  </div>
+</div>
+</main>
+</body></html>

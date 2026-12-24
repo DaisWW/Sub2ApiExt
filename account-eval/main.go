@@ -134,6 +134,6 @@ func installMenu(ctx context.Context, source *Source, gateway *Gateway, publicUR
 	if _, err := gateway.menu(ctx, headers, Menu{URL: publicURL}); err != nil {
 		return fmt.Errorf("安装管理员菜单失败：%w", err)
 	}
-	fmt.Println("管理员测评入口已安装，现有菜单已保留。")
+	fmt.Println("已安装「账户测评」和「请求记录」两个管理员入口，其他菜单已保留。")
 	return nil
 }
