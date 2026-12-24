@@ -76,7 +76,7 @@ func TestWorkbenchBrowserFixture(t *testing.T) {
 	go func() { done <- e.loop(ctx) }()
 	defer func() { cancel(); <-done }()
 	dir := t.TempDir()
-	records, err := openRecords(ctx, dir+"/requests.db", dir+"/requests.sock", nil)
+	records, err := openRecords(ctx, dir+"/requests.db", dir+"/requests.sock", testRecordDirectory(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,19 +8,14 @@ import (
 	"time"
 )
 
-type recordFilter struct {
-	Since, Until int64
-}
-
 type conversation struct {
 	Thread, Preview                string
 	First, Latest, Count, Failures int64
 }
 
 type recordUser struct {
-	UID           int64
-	Username      string
-	Latest, Count int64
+	UID      int64
+	Username string
 }
 
 type recordCursor struct {
@@ -67,7 +62,6 @@ func (s *Server) recordSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	var q struct {
-		recordFilter
 		View, User string
 		UID        *int64
 		Thread     *string
@@ -77,8 +71,7 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &q) {
 		return
 	}
-	if q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || q.Since < 0 || q.Until < 0 ||
-		q.Until > 0 && q.Until <= q.Since || q.UID != nil && *q.UID < 0 ||
+	if q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || q.UID != nil && *q.UID < 0 ||
 		q.Thread != nil && *q.Thread != "" && !validID.MatchString(*q.Thread) ||
 		q.After != nil && (q.After.Started < 0 || q.After.ID < 1) {
 		bad(w, 400, "筛选条件无效")
@@ -92,9 +85,9 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	case q.View == "users":
 		data, err = s.records.users(ctx, q.User)
 	case q.View == "conversations" && q.UID != nil:
-		data, err = s.records.conversations(ctx, *q.UID, q.recordFilter, q.Page)
+		data, err = s.records.conversations(ctx, *q.UID, q.Page)
 	case q.View == "" && q.UID != nil:
-		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.recordFilter, q.After)
+		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.After)
 	default:
 		bad(w, 400, "查询范围无效")
 		return
@@ -107,15 +100,10 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, error) {
-	where := "started>=?"
-	args := []any{s.settings.Load().cutoff()}
-	if query != "" {
-		where += " AND (instr(lower(username),lower(?))>0 OR CAST(uid AS TEXT)=?)"
-		args = append(args, query, strings.TrimPrefix(query, "#"))
-	}
-	// SQLite selects the bare username from the row supplying max(started).
-	rows, err := s.db.QueryContext(ctx, `SELECT uid,username,max(started),count(*)
- FROM requests WHERE `+where+` GROUP BY uid ORDER BY max(started) DESC,uid LIMIT 51`, args...)
+	query = strings.TrimSpace(query)
+	rows, err := s.pg.QueryContext(ctx, `SELECT id,COALESCE(NULLIF(username,''),email) FROM users
+ WHERE deleted_at IS NULL AND ($1='' OR strpos(lower(username),lower($1))>0
+ OR strpos(lower(email),lower($1))>0 OR id::text=$2) ORDER BY id LIMIT 51`, query, strings.TrimPrefix(query, "#"))
 	if err != nil {
 		return nil, err
 	}
@@ -123,35 +111,35 @@ func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, err
 	items := []recordUser{}
 	for rows.Next() {
 		var v recordUser
-		if err := rows.Scan(&v.UID, &v.Username, &v.Latest, &v.Count); err != nil {
+		if err := rows.Scan(&v.UID, &v.Username); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
 	}
-	return items, rows.Err()
-}
-
-func (s *requestLog) recordRange(uid int64, q recordFilter) (string, []any) {
-	where := "uid=? AND started>=?"
-	args := []any{uid, max(s.settings.Load().cutoff(), q.Since)}
-	if q.Until > 0 {
-		where += " AND started<?"
-		args = append(args, q.Until)
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
-	return where, args
+	if query == "0" || query == "#0" || strings.Contains("未识别用户", query) {
+		var unknown bool
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM requests WHERE uid=0 AND started>=?)`, s.settings.Load().cutoff()).Scan(&unknown); err != nil {
+			return nil, err
+		}
+		if unknown {
+			items = append([]recordUser{{UID: 0}}, items...)
+		}
+	}
+	return items, nil
 }
 
-func (s *requestLog) conversations(ctx context.Context, uid int64, q recordFilter, page int) ([]conversation, error) {
-	where, args := s.recordRange(uid, q)
-	args = append(args, page*40)
+func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]conversation, error) {
 	rows, err := s.db.QueryContext(ctx, `WITH matched AS NOT MATERIALIZED (
- SELECT * FROM requests WHERE `+where+`
+ SELECT * FROM requests WHERE uid=? AND started>=?
  ), groups AS (
  SELECT thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures
  FROM matched GROUP BY thread ORDER BY latest DESC,thread LIMIT 41 OFFSET ?)
  SELECT g.thread,g.first,g.latest,g.n,g.failures,
  coalesce((SELECT substr(preview,1,64) FROM matched r WHERE r.thread=g.thread AND r.preview<>'' ORDER BY started,id LIMIT 1),'')
- FROM groups g ORDER BY latest DESC,thread`, args...)
+ FROM groups g ORDER BY latest DESC,thread`, uid, s.settings.Load().cutoff(), page*40)
 	if err != nil {
 		return nil, err
 	}
@@ -167,8 +155,9 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, q recordFilte
 	return items, rows.Err()
 }
 
-func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, q recordFilter, after *recordCursor) ([]requestDetail, error) {
-	where, args := s.recordRange(uid, q)
+func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]requestDetail, error) {
+	where := "uid=? AND started>=?"
+	args := []any{uid, s.settings.Load().cutoff()}
 	if thread != nil {
 		where += " AND thread=?"
 		args = append(args, *thread)

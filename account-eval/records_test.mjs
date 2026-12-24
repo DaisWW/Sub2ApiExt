@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const shared = readFileSync(new URL('./web/shared.js', import.meta.url), 'utf8');
 const records = readFileSync(new URL('./web/records.js', import.meta.url), 'utf8');
-const user = (UID) => ({ UID, Username: '用户' + UID, Count: 3, Latest: 1000 });
+const user = (UID) => ({ UID, Username: '用户' + UID });
 const record = (ID, Thread = 'a', Preview = '提问' + ID) => ({ ID, Thread, Preview, Started: ID + 1000, Outcome: 'success', Duration: 1 });
 const text = (node) => [node.textContent || '', ...node.children.map(text)].join(' ');
 
@@ -171,7 +171,27 @@ test('an early user selection keeps its timeline while settings finish loading',
   assert.equal(searches, 2);
 });
 
-test('the records page has no content, model or outcome filters', () => {
+test('directory users remain selectable without records and explain disabled collection', async () => {
+  const calls = [];
+  const page = recordPage((path, query) => {
+    calls.push(query);
+    if (path === 'records') return { days: 7, enabled: false };
+    return query.View === 'users' ? [user(3)] : [];
+  });
+  await page.start();
+  assert.equal(page.$('#record-user-search').value, '用户3 #3');
+  assert.match(text(page.$('#record-detail')), /采集已关闭/);
+  assert.match(text(page.$('#record-user-options')), /用户3 #3/);
+  assert.doesNotMatch(text(page.$('#record-user-options')), /undefined|1970|NaN/);
+  for (const query of calls.filter(Boolean)) {
+    assert.equal(Object.hasOwn(query, 'Since'), false);
+    assert.equal(Object.hasOwn(query, 'Until'), false);
+  }
+});
+
+test('the records page has no time, content, model or outcome filters', () => {
   const html = readFileSync(new URL('./web/records.html', import.meta.url), 'utf8');
   assert.doesNotMatch(html, /name="(?:Keyword|Model|Outcome)"/);
+  assert.doesNotMatch(html, /record-filters|record-dates|type="date"/);
+  assert.doesNotMatch(records, /recordQuery|record-filters|\bSince\b|\bUntil\b/);
 });

@@ -6,7 +6,7 @@ const recordDate = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-
 const recordUser = (user) => user.UID ? (user.Username || '用户') + ' #' + user.UID : '未识别用户';
 const recordThread = (thread) => thread ? '对话 ' + thread.slice(0, 8) : '未归类请求';
 const recordPost = (data) => api('records/search', { method: 'POST', body: JSON.stringify(data) });
-let recordConfig, recordQuery = {}, selectedRecordUser, selectedConversation = null;
+let recordConfig, selectedRecordUser, selectedConversation = null;
 let settingsVersion = 0, userSearchVersion = 0, listVersion = 0, timelineVersion = 0;
 let userSearchTimer, userOptions = [], activeUserOption = -1, timelineCursors = [null];
 
@@ -89,7 +89,7 @@ async function searchRecordUsers(query, open = true) {
   target.replaceChildren();
   for (const [i, user] of userOptions.entries()) {
     const button = el('button', { id: 'record-user-option-' + i, role: 'option', 'aria-selected': String(user.UID === selectedRecordUser?.UID) });
-    button.append(el('span', {}, recordUser(user)), el('small', {}, user.Count + ' 次 · ' + recordDate(user.Latest)));
+    button.append(el('span', {}, recordUser(user)));
     button.onclick = guard(() => selectRecordUser(user));
     target.append(button);
   }
@@ -115,7 +115,7 @@ async function loadConversations(page) {
   const target = $('#record-list');
   target.replaceChildren(el('p', { class: 'hint' }, '正在读取对话框…'));
   $('#record-pages').replaceChildren();
-  const groups = await recordPost({ ...recordQuery, View: 'conversations', UID: uid, Page: page });
+  const groups = await recordPost({ View: 'conversations', UID: uid, Page: page });
   if (version !== listVersion) return;
   target.replaceChildren();
   for (const c of groups.slice(0, 40)) {
@@ -126,7 +126,7 @@ async function loadConversations(page) {
     button.onclick = guard(() => selectConversation(c));
     target.append(button);
   }
-  if (!groups.length) target.append(el('p', { class: 'hint' }, '当前时间范围内没有对话'));
+  if (!groups.length) target.append(el('p', { class: 'hint' }, '保留期内没有对话'));
   pageButtons($('#record-pages'), page, groups.length > 40, loadConversations, '上一页', '下一页');
 }
 
@@ -144,11 +144,11 @@ async function showTimeline(page) {
   $('#record-title').replaceChildren(el('h2', {}, recordUser(user)), el('small', {}, conversation ? recordThread(conversation.Thread) : '全部对话'));
   $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '正在加载时间线…'));
   $('#detail-pages').replaceChildren();
-  const records = await recordPost({ ...recordQuery, UID: user.UID, Thread: conversation?.Thread, After: timelineCursors[page] });
+  const records = await recordPost({ UID: user.UID, Thread: conversation?.Thread, After: timelineCursors[page] });
   if (version !== timelineVersion) return;
   const visible = records.slice(0, 100);
   $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '从早到晚 · 每页最多 100 次请求 · 输入摘要和执行结果，不保存模型回答'));
-  if (!records.length) $('#record-detail').append(el('div', { class: 'empty' }, '当前时间范围内没有请求记录。'));
+  if (!records.length) $('#record-detail').append(el('div', { class: 'empty' }, recordConfig?.enabled === false ? '保留期内没有请求记录。采集已关闭，可在「记录设置」中开启。' : '保留期内没有请求记录。'));
   for (const record of visible) $('#record-detail').append(renderRecordEvent(record));
   if (visible.length) {
     const last = visible.at(-1);
@@ -226,18 +226,6 @@ $('#record-settings').onsubmit = guard(async (event) => {
   if (days < recordConfig.days && !confirm('将清理超过 ' + days + ' 天的输入和结果，清理后无法恢复。继续保存？')) return;
   if (!await loadRecordSettings({ method: 'PUT', body: JSON.stringify({ enabled, days }) })) return;
   notice('记录设置已保存，网关将在数秒内同步');
-  if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
-});
-$('#record-filters').onsubmit = guard(async (event) => {
-  event.preventDefault();
-  const { from, to } = Object.fromEntries(new FormData(event.target));
-  if (from && to && to < from) throw new Error('结束日期不能早于开始日期');
-  const end = to && new Date(to + 'T00:00:00');
-  recordQuery = { Since: from ? Date.parse(from + 'T00:00:00') : 0, Until: end ? end.setDate(end.getDate() + 1) : 0 };
-  if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
-});
-$('#record-filters').onreset = guard(async () => {
-  recordQuery = {};
   if (selectedRecordUser) await selectRecordUser(selectedRecordUser, selectedConversation);
 });
 document.addEventListener('accessdenied', clearRecords);

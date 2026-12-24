@@ -53,7 +53,7 @@ HTML 回答保留原文，预览使用仅允许脚本的 opaque-origin sandbox�
 
 ## 请求记录
 
-管理员在主站侧栏直接点击「请求记录」。用户下拉框支持展开选择和搜索用户名或 ID，只列出保留期内有记录的用户。选择后默认查看该用户全部对话的时间线，点左侧对话框或记录上的对话编号查看单个对话。「时间范围」默认折叠，不选择时包含整个保留期。右上角「记录设置」用于采集开关和保留期。也可以从主站域名直接访问 `/account-eval/records.html`。旧链接 `/account-eval/#records` 会跳转到该页。首次安装默认关闭，保留期默认 7 天，可改为 1–90 天。请在启用前告知使用者记录范围。查询和设置都验证主站管理员身份，访问日志只记管理员 ID 和操作方法。关闭后停止采集，已有记录仍按保留期清理。缩短保留期后旧数据立即从查询隐藏，后台分批删除，无法恢复。设置和记录存放在测评持久卷的独立 `requests.db`，无需重启。
+管理员在主站侧栏直接点击「请求记录」。用户下拉框支持展开选择和搜索用户名、邮箱或 ID，从主站只读用户目录列出未删除的用户，没有记录的用户也可选择。无法关联用户的现存记录归入「未识别用户」。选择后默认查看该用户全部对话的时间线，点左侧对话框或记录上的对话编号查看单个对话。不设时间筛选，始终查询配置保留期内的全部记录。右上角「记录设置」用于采集开关和保留期。也可以从主站域名直接访问 `/account-eval/records.html`。旧链接 `/account-eval/#records` 会跳转到该页。首次安装默认关闭，保留期默认 7 天，可改为 1–90 天。请在启用前告知使用者记录范围。查询和设置都验证主站管理员身份，访问日志只记管理员 ID 和操作方法。关闭后停止采集，已有记录仍按保留期清理。缩短保留期后旧数据立即从查询隐藏，后台分批删除，无法恢复。设置和记录存放在测评持久卷的独立 `requests.db`，无需重启。
 
 只处理经过门禁的 HTTP POST `/responses`、`/chat/completions` 和 `/messages`，含 `/v1` 前缀版本。网关在转发时复制有限的输入，后台解析普通 JSON、gzip 和 zstd。每条最多保留最后一个用户文本片段的前 200 字，命中凭据特征时整段隐藏。规则无法识别所有敏感内容。历史对话、工具输出和模型回答不写入记录。请求或解压内容超过 2 MiB、四个缓冲均忙时跳过摘要。队列或存储异常可能漏记，页面显示漏记计数。
 
@@ -81,10 +81,10 @@ node --check web/app.js
 node --test model_selection_test.mjs history_test.mjs records_test.mjs
 # 指向独立测试 PostgreSQL，禁止使用生产连接
 $env:EVAL_TEST_DATABASE_URL='postgres://postgres@127.0.0.1:5432/account_eval_test?sslmode=disable'
-go test -run 'TestSourceReadOnlyCatalogAndProxy|TestRequestOwnerJoin' -v
+go test -run 'TestSourceReadOnlyCatalogAndProxy|TestRequestOwnerJoin|TestRecordUserDirectory' -v
 ```
 
-Go 测试覆盖完成/截断事件、管理员权限、菜单合并、SVG 校验、题组快照、账户去重、批次/账户调度、取消、重启保留和凭据不序列化。浏览器验证可选运行 `EVAL_BROWSER_ADDR=127.0.0.1:8091` 下的 `TestWorkbenchBrowserFixture`；它只编入测试，使用模拟数据和响应，不进入正式服务。
+Go 测试覆盖完成/截断事件、管理员权限、菜单合并、SVG 校验、题组快照、账户去重、批次/账户调度、取消、重启保留和凭据不序列化。浏览器验证可选运行 `EVAL_BROWSER_ADDR=127.0.0.1:8091` 下的 `TestWorkbenchBrowserFixture`，同时指定上述隔离 PostgreSQL 地址；它只编入测试，使用临时用户表、模拟数据和响应，不进入正式服务。
 
 真实请求验收单独使用 `TestLiveAccountBatch`，仅在显式设置 `EVAL_LIVE_CONFIG` 时执行，会产生上游用量。该变量指向权限受限的 JSON 配置，包含管理员登录的 `email`、`password`、PostgreSQL 连接变量映射 `database`（`PGHOST` 等）及 `accounts` 列表（每项为 `id`、`model`）。同平台账户使用相同模型。测试通过真实主站管理员验证、测评 HTTP API、批次 Worker 和上游请求，每个账户验证一道逻辑题及一道 SVG HTML 题，要求有效完成事件、非空回答和 HTML/SVG 结果；主数据库连接强制只读，题库与历史写入临时 SQLite。配置不要放入仓库或日志，推荐通过 stdin 写入临时容器的 tmpfs，执行 `go test -count=1 -run '^TestLiveAccountBatch$' -v` 后移除容器。
 
