@@ -23,7 +23,7 @@ import (
 )
 
 func TestLatestInput(t *testing.T) {
-	p := newParser()
+	var p previewParser
 	defer p.close()
 	cases := []struct{ input, text, kind string }{
 		{`{"input":[{"role":"user","content":"历史"},{"role":"assistant","content":"回复"},{"role":"user","content":[{"type":"input_image","image_url":"file"},{"type":"input_text","text":"当前, \"]}"}]}]}`, `当前, "]}`, "user"},
@@ -35,6 +35,12 @@ func TestLatestInput(t *testing.T) {
 		{`{"input":"password example"}`, "", "redacted"},
 		{`{"input":"https://name:pass@example.org"}`, "", "redacted"},
 		{`{"input":"sk-synthetic-value"}`, "", "redacted"},
+		{`{"input":[]}`, "", "skipped"},
+		{`{"input":[{"role":"user","content":[] }]}`, "", "skipped"},
+		{`{"input":[{"role":"user","content":[{"type":"text","text":"本轮输入"},{"type":"input_text","text":"<environment_context>忽略"}]}]}`, "本轮输入", "user"},
+		{`{"input":"<system-reminder>## My request: 不应记录"}`, "", "skipped"},
+		{`{"input":"## My request: <system-reminder>忽略"}`, "", "skipped"},
+		{`{"input":"` + strings.Repeat("测", 200) + ` password=example"}`, "", "redacted"},
 		{`{"input":"简单测试"}`, "简单测试", "user"},
 		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"历史"},`, 32) + `{"type":"text","text":"当前"}]}]}`, "当前", "user"},
 		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"上下文"},`, 32) + `{"type":"tool_result"}]}]}`, "", "continuation"},
@@ -55,6 +61,21 @@ func TestLatestInput(t *testing.T) {
 			got := p.parse(payload, encoding)
 			if got.kind != tc.kind || got.text != tc.text {
 				t.Errorf("%s: %.80s %+v", encoding, tc.input, got)
+			}
+		}
+	}
+}
+
+func TestLastItemMatchesDecoder(t *testing.T) {
+	for _, value := range []any{"a,b", "a\\\",b", "a\\\\", "{}], \"", nil, []int{1, 2}, []string{"\\\"\\\\,", ",{}"}, map[string]any{"a": "\\\",", "b": []string{"]", "{}"}}} {
+		want, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, head := range []string{"[ ", `[1, "foo",{"nested":[0]}, `} {
+			data := append(append([]byte(head), want...), ' ', ']')
+			if !bytes.Equal(lastItem(data), want) {
+				t.Fatalf("last item of %s: want %s", data, want)
 			}
 		}
 	}
@@ -86,7 +107,7 @@ func recordingProxy(t *testing.T, reply http.Handler) (*policyHandler, *net.Unix
 }
 
 func TestCompressedPreviewLimits(t *testing.T) {
-	p := newParser()
+	var p previewParser
 	defer p.close()
 	for _, n := range []int{maxCapture + 1, 16} {
 		var buf bytes.Buffer
@@ -116,7 +137,7 @@ func TestAbortedResponse(t *testing.T) {
 			t.Fatalf("partial HTTP 200: %s", v.Outcome)
 		}
 	}()
-	defer trace.finish(r)
+	defer trace.finish(r.Context())
 	io.WriteString(trace, "partial")
 	panic(http.ErrAbortHandler)
 }
@@ -192,7 +213,7 @@ func TestRecordTerminalEvents(t *testing.T) {
 		for i := 0; i < len(tc.body); i += 7 {
 			io.WriteString(trace, tc.body[i:min(i+7, len(tc.body))])
 		}
-		trace.finish(r)
+		trace.finish(r.Context())
 		if v := <-s.results; v.Outcome != tc.want || w.Body.String() != tc.body {
 			t.Errorf("%.60q: got %s, want %s, forwarded %v", tc.body, v.Outcome, tc.want, w.Body.String() == tc.body)
 		}
@@ -208,9 +229,46 @@ func TestCompletedBeforeDisconnect(t *testing.T) {
 	trace.Header().Set("Content-Type", "text/event-stream")
 	io.WriteString(trace, "event: response.completed\ndata: {}\n\n")
 	cancel()
-	trace.finish(r)
+	trace.finish(r.Context())
 	if v := <-s.results; v.Outcome != "success" {
 		t.Errorf("client closed after completed event: %s", v.Outcome)
+	}
+}
+
+func TestCaptureHandoff(t *testing.T) {
+	s := newRecorder()
+	// Do not start a worker. Finishing the HTTP request must not wait for it.
+	for _, tc := range []struct {
+		payload string
+		limit   int64
+	}{
+		{`{"input":"complete"}`, 100},
+		{`{"input":"partial"}`, 5},
+		{strings.Repeat("x", maxCapture+1), maxCapture + 1},
+	} {
+		r := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(tc.payload))
+		r.ContentLength = -1
+		trace := s.observe(httptest.NewRecorder(), r)
+		if _, err := io.Copy(io.Discard, io.LimitReader(r.Body, tc.limit)); err != nil {
+			t.Fatal(err)
+		}
+		trace.finish(r.Context())
+		result := <-s.results
+		if tc.limit > int64(len(tc.payload)) {
+			if len(s.inputs) != 1 || len(s.buffers) != cap(s.buffers)-1 {
+				t.Fatal("completed body released before parsing")
+			}
+			job := <-s.inputs
+			if string(job.data) != tc.payload || job.ready != result.preview {
+				t.Fatal("lost payload or completion channel")
+			}
+			s.recycle(job.data)
+		} else if len(s.inputs) != 0 || len(result.preview) != 1 || (<-result.preview).kind != "skipped" {
+			t.Fatal("incomplete body published")
+		}
+		if len(s.buffers) != cap(s.buffers) {
+			t.Fatal("leaked capture buffer")
+		}
 	}
 }
 

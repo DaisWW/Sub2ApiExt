@@ -10,21 +10,23 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-const maxCapture = 2 << 20
+const (
+	maxCapture   = 2 << 20
+	captureSlots = 4
+)
 
 // The request path never waits for the parser, socket or database.
 type recorder struct {
 	enabled atomic.Bool
 	dropped atomic.Uint64
 	buffers chan []byte
-	inputs  chan *capture
+	inputs  chan previewJob
 	results chan record
 }
 
@@ -37,8 +39,12 @@ type record struct {
 }
 
 func newRecorder() *recorder {
-	s := &recorder{buffers: make(chan []byte, 4), inputs: make(chan *capture, 4), results: make(chan record, 256)}
-	for i := 0; i < cap(s.buffers); i++ {
+	s := &recorder{
+		buffers: make(chan []byte, captureSlots),
+		inputs:  make(chan previewJob, captureSlots),
+		results: make(chan record, 256),
+	}
+	for range captureSlots {
 		s.buffers <- nil
 	}
 	return s
@@ -55,6 +61,31 @@ func recordable(r *http.Request) bool {
 	return false
 }
 
+type previewJob struct {
+	data     []byte
+	encoding string
+	ready    chan snippet
+}
+
+func (s *recorder) recycle(data []byte) {
+	clear(data)
+	s.buffers <- data[:0]
+}
+
+func (s *recorder) parseInputs(ctx context.Context) {
+	var parser previewParser
+	defer parser.close()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-s.inputs:
+			job.ready <- parser.parse(job.data, job.encoding)
+			s.recycle(job.data)
+		}
+	}
+}
+
 func (s *recorder) run(ctx context.Context, recordSocket string) {
 	addr := &net.UnixAddr{Name: recordSocket, Net: "unixgram"}
 	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Net: "unixgram"})
@@ -64,51 +95,25 @@ func (s *recorder) run(ctx context.Context, recordSocket string) {
 	}
 	defer conn.Close()
 	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		parser := newParser()
-		defer parser.close()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case c := <-s.inputs:
-				c.ready <- parser.parse(c.pending, c.encoding)
-				clear(c.pending)
-				s.buffers <- c.pending[:0]
-			}
-		}
-	}()
+	go func() { defer close(done); s.parseInputs(ctx) }()
 	defer func() { <-done }()
 	tick := time.NewTicker(3 * time.Second)
 	defer tick.Stop()
-	send := func(v record) {
+	send := func(v record) bool {
 		v.Dropped = s.dropped.Load()
 		b, _ := json.Marshal(v)
 		conn.SetWriteDeadline(time.Now().Add(10 * time.Millisecond))
 		_, err := conn.WriteToUnix(b, addr)
-		if err != nil && v.Outcome != "" {
-			s.dropped.Add(1)
-		}
-		if v.Outcome == "" {
-			s.enabled.Store(err == nil)
-		}
+		return err == nil
 	}
-	check := func() {
-		if _, err := os.Stat(recordSocket); err != nil {
-			s.enabled.Store(false)
-			return
-		}
-		send(record{})
-	}
-	check()
+	s.enabled.Store(send(record{}))
 	var previous uint64
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			check()
+			s.enabled.Store(send(record{}))
 			if n := s.dropped.Load(); n != previous {
 				log.Printf("request records dropped: %d", n)
 				previous = n
@@ -123,47 +128,54 @@ func (s *recorder) run(ctx context.Context, recordSocket string) {
 					return
 				}
 			}
-			send(v)
+			if !send(v) {
+				s.dropped.Add(1)
+			}
 		}
 	}
 }
 
 // A transport may still be reading the upload after the response arrives.
-// Only the owner of buf may publish it to the parser.
+// Read and finish transfer ownership of job.data exactly once.
 type capture struct {
 	io.ReadCloser
-	pool         *recorder
-	encoding     string
-	length       int64
-	mu           sync.Mutex
-	buf, pending []byte
-	ready        chan snippet
+	pool   *recorder
+	length int64
+	mu     sync.Mutex
+	job    previewJob
 }
 
 func (c *capture) Read(p []byte) (int, error) {
 	n, err := c.ReadCloser.Read(p)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.buf != nil {
-		if n > cap(c.buf)-len(c.buf) || (err != nil && err != io.EOF) {
-			c.release()
-		} else {
-			c.buf = append(c.buf, p[:n]...)
-			if err == io.EOF || int64(len(c.buf)) == c.length {
-				c.pending, c.buf = c.buf, nil
-				c.pool.inputs <- c // one queue slot reserved per buffer
-			}
-		}
+	buf := c.job.data
+	if buf == nil {
+		return n, err
+	}
+	if n > cap(buf)-len(buf) || (err != nil && err != io.EOF) {
+		c.discard()
+		return n, err
+	}
+	c.job.data = append(buf, p[:n]...)
+	if err == io.EOF || int64(len(c.job.data)) == c.length {
+		c.pool.inputs <- c.job // one queue slot reserved per buffer
+		c.job.data = nil
 	}
 	return n, err
 }
 
-func (c *capture) release() {
-	if c.buf != nil {
-		clear(c.buf)
-		c.pool.buffers <- c.buf[:0]
-		c.buf = nil
-		c.ready <- snippet{kind: "skipped"}
+func (c *capture) finish() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.discard()
+}
+
+func (c *capture) discard() {
+	if c.job.data != nil {
+		c.pool.recycle(c.job.data)
+		c.job.data = nil
+		c.job.ready <- snippet{kind: "skipped"}
 	}
 }
 
@@ -175,7 +187,7 @@ type observedResponse struct {
 	input                 *capture
 	stream, wrote, broken bool
 	jsonBody              bool
-	eventName, pending    string
+	eventOutcome, pending string
 	line                  [1024]byte
 	used                  int
 	last                  byte
@@ -213,10 +225,13 @@ func (s *recorder) observe(w http.ResponseWriter, r *http.Request) *observedResp
 		if buf == nil {
 			buf = make([]byte, 0, maxCapture)
 		}
-		c := &capture{ReadCloser: r.Body, encoding: strings.ToLower(r.Header.Get("Content-Encoding")), length: r.ContentLength, pool: s, buf: buf, ready: make(chan snippet, 1)}
+		c := &capture{
+			ReadCloser: r.Body, length: r.ContentLength, pool: s,
+			job: previewJob{data: buf, encoding: strings.ToLower(r.Header.Get("Content-Encoding")), ready: make(chan snippet, 1)},
+		}
 		r.Body = c
 		t.input = c
-		t.record.preview = c.ready
+		t.record.preview = c.job.ready
 	default:
 	}
 	return t
@@ -343,7 +358,7 @@ func (t *observedResponse) event() {
 		if t.pending != "" {
 			t.record.Outcome = t.pending
 		}
-		t.eventName, t.pending = "", ""
+		t.eventOutcome, t.pending = "", ""
 		return
 	}
 	key, value, found := bytes.Cut(line, []byte{':'})
@@ -353,7 +368,7 @@ func (t *observedResponse) event() {
 	value = bytes.TrimSpace(value)
 	switch string(key) {
 	case "event":
-		t.eventName = terminal(string(value))
+		t.eventOutcome = terminal(string(value))
 	case "data":
 		if t.pending == "failed" {
 			return
@@ -363,47 +378,47 @@ func (t *observedResponse) event() {
 			return
 		}
 		// Avoid decoding ordinary token deltas on the response path.
-		if t.eventName == "" && !bytes.Contains(value, []byte("completed")) && !bytes.Contains(value, []byte("message_stop")) &&
+		if t.eventOutcome == "" && !bytes.Contains(value, []byte("completed")) && !bytes.Contains(value, []byte("message_stop")) &&
 			!bytes.Contains(value, []byte("error")) && !bytes.Contains(value, []byte("failed")) && !bytes.Contains(value, []byte("incomplete")) {
 			return
 		}
-		t.pending = t.objectOutcome(value, t.eventName)
+		t.pending = t.objectOutcome(value, t.eventOutcome)
 	}
 }
 
-func (t *observedResponse) finish(r *http.Request) {
+func (t *observedResponse) outcome(ctx context.Context) string {
+	switch {
+	case t.record.Status >= 400 || t.record.Outcome == "failed":
+		return "failed"
+	case t.broken || t.record.Status == 0:
+		return "interrupted"
+	case t.record.Outcome == "success":
+		return "success" // A client may close as soon as it receives the terminal event.
+	case ctx.Err() != nil:
+		return "interrupted"
+	case t.record.Status >= 300 || !t.wrote:
+		return "unknown"
+	case t.jsonBody:
+		if outcome := t.objectOutcome(bytes.TrimSpace(t.line[:t.used]), "success"); outcome != "" {
+			return outcome
+		}
+	case !t.stream:
+		return "success"
+	}
+	return "interrupted"
+}
+
+func (t *observedResponse) finish(ctx context.Context) {
 	if cause := recover(); cause != nil {
 		t.broken = true
 		defer panic(cause)
 	}
 	if t.input != nil {
-		t.input.mu.Lock()
-		t.input.release()
-		t.input.mu.Unlock()
+		t.input.finish()
 	}
 	v := t.record
 	v.Duration = time.Since(t.start).Milliseconds()
-	switch {
-	case v.Status >= 400 || v.Outcome == "failed":
-		v.Outcome = "failed"
-	case t.broken || v.Status == 0:
-		v.Outcome = "interrupted"
-	case v.Outcome == "success":
-		// A client may close immediately after receiving the terminal event.
-	case r.Context().Err() != nil:
-		v.Outcome = "interrupted"
-	case v.Status < 200 || v.Status >= 300 || !t.wrote:
-		v.Outcome = "unknown"
-	case t.jsonBody:
-		v.Outcome = t.objectOutcome(bytes.TrimSpace(t.line[:t.used]), "success")
-		if v.Outcome == "" {
-			v.Outcome = "interrupted"
-		}
-	case !t.stream:
-		v.Outcome = "success"
-	case v.Outcome == "":
-		v.Outcome = "interrupted"
-	}
+	v.Outcome = t.outcome(ctx)
 	select {
 	case t.pool.results <- v:
 	default:

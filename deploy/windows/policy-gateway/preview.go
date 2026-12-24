@@ -14,16 +14,15 @@ import (
 
 type snippet struct{ text, kind string }
 
-type parser struct{ z *zstd.Decoder }
+type previewParser struct{ z *zstd.Decoder }
 
-func newParser() *parser { return &parser{} }
-func (p *parser) close() {
+func (p *previewParser) close() {
 	if p.z != nil {
 		p.z.Close()
 	}
 }
 
-func (p *parser) parse(data []byte, encoding string) snippet {
+func (p *previewParser) parse(data []byte, encoding string) snippet {
 	skip := snippet{kind: "skipped"}
 	var reader io.Reader
 	switch encoding {
@@ -58,139 +57,149 @@ func (p *parser) parse(data []byte, encoding string) snippet {
 		}
 		data = raw
 	}
-	var payload struct{ Input, Messages lastInput }
+	var payload struct{ Input, Messages snippet }
 	if json.Unmarshal(data, &payload) != nil {
 		return skip
 	}
 	if payload.Input.kind != "" {
-		return payload.Input.snippet
+		return payload.Input
 	}
 	if payload.Messages.kind != "" {
-		return payload.Messages.snippet
+		return payload.Messages
 	}
 	return skip
 }
 
-type lastInput struct{ snippet }
+// Only the final item belongs to this request. Looking back for a user
+// would replay a previous question on tool results and continuations.
+func (v *snippet) UnmarshalJSON(data []byte) error {
+	*v = lastInput(lastItem(data))
+	return nil
+}
 
-// Only inspect the final item. Searching backwards for any user role would
-// replay an old question on every tool result and assistant continuation.
-func (v *lastInput) UnmarshalJSON(data []byte) error {
-	v.snippet = snippet{kind: "skipped"}
-	if data[0] == '[' {
-		// The parent decoder has already validated JSON. Skip nested separators
-		// without allocating a slice proportional to the conversation length.
-		data = data[1 : len(data)-1]
-		start, depth := 0, 0
-		quoted := false
-		for i := 0; i < len(data); i++ {
-			b := data[i]
-			if quoted {
-				if b == '\\' {
-					i++
-				} else if b == '"' {
-					quoted = false
-				}
-				continue
+func lastItem(data []byte) []byte {
+	if data[0] != '[' {
+		return data
+	}
+	// The parent decoder has already validated the array. Scan only the final
+	// item, ignoring separators in nested objects and escaped string content.
+	data = data[1 : len(data)-1]
+	depth, quoted := 0, false
+	for i := len(data) - 1; i >= 0; i-- {
+		if data[i] == '"' {
+			end := i
+			for i > 0 && data[i-1] == '\\' {
+				i--
 			}
-			switch b {
-			case '"':
-				quoted = true
-			case '[', '{':
-				depth++
-			case ']', '}':
-				depth--
-			case ',':
-				if depth == 0 {
-					start = i + 1
-				}
+			if (end-i)%2 == 0 {
+				quoted = !quoted
+			}
+			continue
+		}
+		if quoted {
+			continue
+		}
+		switch data[i] {
+		case ']', '}':
+			depth++
+		case '[', '{':
+			depth--
+		case ',':
+			if depth == 0 {
+				return bytes.TrimSpace(data[i+1:])
 			}
 		}
-		data = bytes.TrimSpace(data[start:])
 	}
+	return bytes.TrimSpace(data)
+}
+
+func lastInput(data []byte) snippet {
+	skip := snippet{kind: "skipped"}
 	if len(data) == 0 {
-		return nil
+		return skip
+	}
+	if data[0] == '"' {
+		return userContent(data)
+	}
+	var item struct {
+		Role, Type string
+		Content    json.RawMessage
+	}
+	if json.Unmarshal(data, &item) != nil {
+		return skip
+	}
+	if item.Role == "user" && (item.Type == "" || item.Type == "message") {
+		return userContent(item.Content)
+	}
+	if item.Role == "assistant" || item.Role == "tool" || strings.HasSuffix(item.Type, "_output") {
+		return snippet{kind: "continuation"}
+	}
+	return skip
+}
+
+func userContent(data []byte) snippet {
+	skip := snippet{kind: "skipped"}
+	if len(data) == 0 {
+		return skip
 	}
 	var text string
-	if data[0] == '"' {
-		if json.Unmarshal(data, &text) != nil {
-			return nil
+	if data[0] == '[' {
+		parts := json.NewDecoder(bytes.NewReader(data))
+		if _, err := parts.Token(); err != nil {
+			return skip
+		}
+		for parts.More() {
+			var part struct{ Type, Text string }
+			if parts.Decode(&part) != nil {
+				return skip
+			}
+			switch part.Type {
+			case "tool_result":
+				return snippet{kind: "continuation"}
+			case "input_text", "text":
+				if s := inputText(part.Text); s != "" {
+					text = s
+				}
+			}
 		}
 	} else {
-		var item struct {
-			Role, Type string
-			Content    json.RawMessage
+		if json.Unmarshal(data, &text) != nil {
+			return skip
 		}
-		if json.Unmarshal(data, &item) != nil {
-			return nil
-		}
-		if item.Role != "user" || (item.Type != "" && item.Type != "message") {
-			if item.Role == "assistant" || item.Role == "tool" || strings.HasSuffix(item.Type, "_output") {
-				v.kind = "continuation"
-			}
-			return nil
-		}
-		if len(item.Content) == 0 {
-			return nil
-		}
-		if item.Content[0] == '[' {
-			parts := json.NewDecoder(bytes.NewReader(item.Content))
-			if _, err := parts.Token(); err != nil {
-				return nil
-			}
-			for parts.More() {
-				var part struct{ Type, Text string }
-				if parts.Decode(&part) != nil {
-					return nil
-				}
-				if part.Type == "tool_result" {
-					v.kind = "continuation"
-					return nil
-				}
-				if part.Type == "input_text" || part.Type == "text" {
-					s := strings.TrimSpace(part.Text)
-					if s != "" && !contextBlock(s) {
-						text = s
-					}
-				}
-			}
-		} else if json.Unmarshal(item.Content, &text) != nil {
-			return nil
+		text = inputText(text)
+	}
+	return previewText(text)
+}
+
+func inputText(s string) string {
+	s = strings.TrimSpace(s)
+	for _, prefix := range []string{"<environment_context>", "<permissions instructions>", "<turn_aborted>", "<system-reminder>", "<subagent_notification>", "<INSTRUCTIONS>", "# AGENTS.md instructions", "<app-context>", "<local-command-", "<command-name>", "<user_action>"} {
+		if strings.HasPrefix(s, prefix) {
+			return ""
 		}
 	}
-	text = strings.TrimSpace(text)
-	if text == "" || contextBlock(text) {
-		return nil
-	}
+	return s
+}
+
+func previewText(text string) snippet {
 	for _, marker := range []string{"## My request for Codex:", "## My request:"} {
 		if i := strings.LastIndex(text, marker); i >= 0 {
-			text = strings.TrimSpace(text[i+len(marker):])
+			text = inputText(text[i+len(marker):])
 			break
 		}
 	}
-	if text == "" || contextBlock(text) {
-		return nil
+	if text == "" {
+		return snippet{kind: "skipped"}
 	}
 	if sensitive.MatchString(text) || credentialHint.MatchString(text) {
-		v.kind = "redacted"
-		return nil
+		return snippet{kind: "redacted"}
 	}
 	end := 0
 	for i := 0; i < 200 && end < len(text); i++ {
 		_, n := utf8.DecodeRuneInString(text[end:])
 		end += n
 	}
-	v.snippet = snippet{kind: "user", text: strings.Clone(text[:end])}
-	return nil
-}
-
-func contextBlock(s string) bool {
-	for _, prefix := range []string{"<environment_context>", "<permissions instructions>", "<turn_aborted>", "<system-reminder>", "<subagent_notification>", "<INSTRUCTIONS>", "# AGENTS.md instructions", "<app-context>", "<local-command-", "<command-name>", "<user_action>"} {
-		if strings.HasPrefix(s, prefix) {
-			return true
-		}
-	}
-	return false
+	return snippet{kind: "user", text: strings.Clone(text[:end])}
 }
 
 var credentialHint = regexp.MustCompile(`(?i)\b(?:password|passwd|password_hash|authorization|proxy-authorization|dsn|cred(?:ential)?s?|secret|token|cookie|sessionid|access[_-]?token|refresh[_-]?token)\b|(?:^|[\s"'])\w*(?:secret|private[_-]?key|password|passwd|token|cookie|pwd)\s*(?:["']?\s*[:=]|为|是|：|\s+)\s*\S+`)

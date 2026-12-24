@@ -222,7 +222,7 @@ func (h *policyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.records != nil && h.records.enabled.Load() && recordable(r) {
 		trace := h.records.observe(w, r)
-		defer trace.finish(r)
+		defer trace.finish(r.Context())
 		w = trace
 	}
 	userAgent := r.Header.Get("User-Agent")
