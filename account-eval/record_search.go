@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -25,12 +26,25 @@ type recordCursor struct {
 }
 
 type requestDetail struct {
-	ID, Started, Duration, KeyID, Tokens                          int64
-	TurnRequests, TurnFailures                                    int64
-	TurnKinds                                                     map[string]int64
-	Status                                                        int
-	Cost                                                          float64
-	Kind, Preview, Model, Account, KeyName, Outcome, Thread, Turn string
+	recordCursor
+	Duration, KeyID, Tokens                int64
+	Status                                 int
+	Cost                                   float64
+	Kind, Model, Account, KeyName, Outcome string
+}
+
+type turnKey struct{ Thread, Turn string }
+
+type turnSummary struct {
+	TurnRequests, TurnFailures int64
+	TurnKinds                  map[string]int64
+}
+
+type timelineRequest struct {
+	requestDetail
+	turnKey
+	turnSummary
+	Preview string
 }
 
 func (s *Server) recordSettings(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +108,8 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 		data, err = s.records.conversations(ctx, *q.UID, q.Page)
 	case q.View == "messages" && q.UID != nil && *q.UID > 0:
 		data, err = s.records.messages(ctx, *q.UID, q.Thread, q.After)
-	case q.View == "requests" && q.UID != nil && *q.UID > 0 && q.Message != nil && q.Message.ID > 0 && q.Message.Started > 0 && q.Thread == nil:
+	case q.View == "requests" && q.UID != nil && *q.UID > 0 && q.Thread == nil &&
+		q.Message != nil && q.Message.ID > 0 && q.Message.Started > 0:
 		data, err = s.records.messageRequests(ctx, *q.UID, *q.Message, q.After)
 	case q.View == "" && q.UID != nil:
 		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.After)
@@ -109,6 +124,21 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, 200, data)
 }
 
+// Drain and close the result before the caller issues its next query.
+// The record database has a single connection.
+func readRecords[T any](rows *sql.Rows, scan func(*T) error) ([]T, error) {
+	defer rows.Close()
+	items := []T{}
+	for rows.Next() {
+		var item T
+		if err := scan(&item); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, error) {
 	query = strings.TrimSpace(query)
 	rows, err := s.pg.QueryContext(ctx, `SELECT id,COALESCE(NULLIF(username,''),email) FROM users
@@ -117,16 +147,10 @@ func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, err
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []recordUser{}
-	for rows.Next() {
-		var v recordUser
-		if err := rows.Scan(&v.UID, &v.Username); err != nil {
-			return nil, err
-		}
-		items = append(items, v)
-	}
-	if err := rows.Err(); err != nil {
+	items, err := readRecords(rows, func(v *recordUser) error {
+		return rows.Scan(&v.UID, &v.Username)
+	})
+	if err != nil {
 		return nil, err
 	}
 	if query == "0" || query == "#0" || strings.Contains("未识别用户", query) {
@@ -156,16 +180,9 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []conversation{}
-	for rows.Next() {
-		var v conversation
-		if err := rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Tokens, &v.Cost, &v.UserInputs, &v.Continuations, &v.Redacted, &v.Skipped, &v.Preview); err != nil {
-			return nil, err
-		}
-		items = append(items, v)
-	}
-	return items, rows.Err()
+	return readRecords(rows, func(v *conversation) error {
+		return rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Tokens, &v.Cost, &v.UserInputs, &v.Continuations, &v.Redacted, &v.Skipped, &v.Preview)
+	})
 }
 
 type messageSummary struct {
@@ -207,16 +224,9 @@ func (s *requestLog) messages(ctx context.Context, uid int64, thread *string, af
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	items := []messageSummary{}
-	for rows.Next() {
-		var m messageSummary
-		if err := rows.Scan(&m.ID, &m.Started, &m.Thread, &m.Kind, &m.Preview, &m.Count, &m.Success, &m.Failed, &m.Interrupted, &m.Tokens, &m.Cost); err != nil {
-			return nil, err
-		}
-		items = append(items, m)
-	}
-	return items, rows.Err()
+	return readRecords(rows, func(m *messageSummary) error {
+		return rows.Scan(&m.ID, &m.Started, &m.Thread, &m.Kind, &m.Preview, &m.Count, &m.Success, &m.Failed, &m.Interrupted, &m.Tokens, &m.Cost)
+	})
 }
 
 func (s *requestLog) messageRequests(ctx context.Context, uid int64, message recordCursor, after *recordCursor) ([]requestDetail, error) {
@@ -236,11 +246,25 @@ func (s *requestLog) messageRequests(ctx context.Context, uid int64, message rec
 		query += " AND (r.started,r.id)>(?,?)"
 		args = append(args, after.Started, after.ID)
 	}
-	return s.requestPage(ctx, query, args)
+	rows, err := s.db.QueryContext(ctx, query+requestOrder, args...)
+	if err != nil {
+		return nil, err
+	}
+	return readRecords(rows, func(v *requestDetail) error {
+		return v.scan(rows)
+	})
 }
 
 const requestColumns = `SELECT r.id,r.started,r.duration,r.key_id,r.key_name,r.tokens,r.cost,r.status,
- r.kind,r.preview,r.model,r.account,r.outcome,r.thread,r.turn`
+ r.kind,r.model,r.account,r.outcome`
+
+const requestOrder = " ORDER BY r.started,r.id LIMIT 101"
+
+func (r *requestDetail) scan(rows *sql.Rows, extra ...any) error {
+	fields := []any{&r.ID, &r.Started, &r.Duration, &r.KeyID, &r.KeyName, &r.Tokens, &r.Cost, &r.Status,
+		&r.Kind, &r.Model, &r.Account, &r.Outcome}
+	return rows.Scan(append(fields, extra...)...)
+}
 
 func recordScope(uid, cutoff int64, thread *string, after *recordCursor) (string, []any) {
 	where := "uid=? AND started>=?"
@@ -256,91 +280,70 @@ func recordScope(uid, cutoff int64, thread *string, after *recordCursor) (string
 	return where, args
 }
 
-func (s *requestLog) requestPage(ctx context.Context, query string, args []any) ([]requestDetail, error) {
-	rows, err := s.db.QueryContext(ctx, query+" ORDER BY r.started,r.id LIMIT 101", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []requestDetail{}
-	for rows.Next() {
-		var v requestDetail
-		if err := rows.Scan(&v.ID, &v.Started, &v.Duration, &v.KeyID, &v.KeyName, &v.Tokens, &v.Cost, &v.Status, &v.Kind, &v.Preview, &v.Model, &v.Account, &v.Outcome, &v.Thread, &v.Turn); err != nil {
-			return nil, err
-		}
-		items = append(items, v)
-	}
-	return items, rows.Err()
-}
-
-func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]requestDetail, error) {
+func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]timelineRequest, error) {
 	cutoff := s.settings.Load().cutoff()
 	where, args := recordScope(uid, cutoff, thread, after)
-	items, err := s.requestPage(ctx, requestColumns+" FROM requests r WHERE "+where, args)
+	query := requestColumns + ",r.preview,r.thread,r.turn FROM requests r WHERE " + where + requestOrder
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	type turnKey struct{ thread, turn string }
-	turns := map[turnKey]struct{}{}
-	for _, item := range items {
-		if item.Turn != "" {
-			turns[turnKey{thread: item.Thread, turn: item.Turn}] = struct{}{}
-		}
-	}
-	if len(turns) == 0 {
-		return items, nil
-	}
-	placeholders := make([]string, 0, len(turns))
-	countsArgs := []any{uid, cutoff}
-	if thread != nil {
-		countsArgs = append(countsArgs, *thread)
-	}
-	for turn := range turns {
-		placeholders = append(placeholders, "(thread=? AND turn=?)")
-		countsArgs = append(countsArgs, turn.thread, turn.turn)
-	}
-	countQuery := `SELECT thread,turn,kind,count(*),sum(outcome IN ('failed','interrupted'))
- FROM requests WHERE uid=? AND started>=?`
-	if thread != nil {
-		countQuery += " AND thread=?"
-	}
-	countQuery += " AND (" + strings.Join(placeholders, " OR ") + ") GROUP BY thread,turn,kind"
-	counts, err := s.db.QueryContext(ctx, countQuery, countsArgs...)
+	items, err := readRecords(rows, func(v *timelineRequest) error {
+		return v.scan(rows, &v.Preview, &v.Thread, &v.Turn)
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer counts.Close()
-	type turnCount struct {
-		requests, failures int64
-		kinds              map[string]int64
-	}
-	byTurn := make(map[turnKey]turnCount, len(turns))
-	for counts.Next() {
-		var turn turnKey
-		var kind string
-		var count, failures int64
-		if err := counts.Scan(&turn.thread, &turn.turn, &kind, &count, &failures); err != nil {
-			return nil, err
-		}
-		v := byTurn[turn]
-		v.requests += count
-		v.failures += failures
-		if v.kinds == nil {
-			v.kinds = make(map[string]int64)
-		}
-		v.kinds[kind] = count
-		byTurn[turn] = v
-	}
-	if err := counts.Err(); err != nil {
+	if err := s.addTurnSummaries(ctx, uid, cutoff, items); err != nil {
 		return nil, err
-	}
-	for i := range items {
-		if count, ok := byTurn[turnKey{thread: items[i].Thread, turn: items[i].Turn}]; ok {
-			items[i].TurnRequests, items[i].TurnFailures = count.requests, count.failures
-			if items[i].TurnKinds == nil {
-				items[i].TurnKinds = count.kinds
-			}
-		}
 	}
 	return items, nil
+}
+
+// Use the page to select turns, then count each turn across the retention window.
+func (s *requestLog) addTurnSummaries(ctx context.Context, uid, cutoff int64, items []timelineRequest) error {
+	totals := make(map[turnKey]turnSummary)
+	args := []any{uid, cutoff}
+	for i := range items {
+		key := items[i].turnKey
+		if _, seen := totals[key]; key.Turn == "" || seen {
+			continue
+		}
+		totals[key] = turnSummary{TurnKinds: make(map[string]int64)}
+		args = append(args, key.Thread, key.Turn)
+	}
+	if len(totals) == 0 {
+		return nil
+	}
+	// With a single turn the two IDs are constant. Group only by kind.
+	scope := "thread=? AND turn=? GROUP BY kind"
+	if len(totals) > 1 {
+		scope = "(thread,turn) IN (VALUES (?,?)" + strings.Repeat(",(?,?)", len(totals)-1) + ") GROUP BY thread,turn,kind"
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT thread,turn,kind,count(*),sum(outcome IN ('failed','interrupted'))
+ FROM requests WHERE uid=? AND started>=? AND `+scope, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key turnKey
+		var kind string
+		var count, failures int64
+		if err := rows.Scan(&key.Thread, &key.Turn, &kind, &count, &failures); err != nil {
+			return err
+		}
+		total := totals[key]
+		total.TurnRequests += count
+		total.TurnFailures += failures
+		total.TurnKinds[kind] = count
+		totals[key] = total
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range items {
+		items[i].turnSummary = totals[items[i].turnKey]
+	}
+	return nil
 }

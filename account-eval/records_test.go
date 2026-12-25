@@ -226,7 +226,7 @@ func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
 		if got := [2]int64{item.TurnRequests, item.TurnFailures}; got != want[key] {
 			t.Errorf("%s counts = %v, want %v", key, got, want[key])
 		}
-		if item.TurnKinds != nil && key == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/same-turn" &&
+		if key == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/same-turn" &&
 			(item.TurnKinds["user"] != 1 || item.TurnKinds["continuation"] != 1 || item.TurnKinds["skipped_too_large"] != 1) {
 			t.Errorf("turn categories were not summarized: %+v", item.TurnKinds)
 		}
@@ -471,9 +471,16 @@ func TestRecordAdmin(t *testing.T) {
 	}
 	m := messages[0]
 	w = request("POST", "/search", "admin-test", fmt.Sprintf(`{"View":"requests","UID":1,"Message":{"Started":%d,"ID":%d}}`, m.Started, m.ID))
-	var details []recordCursor
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &details) != nil || len(details) != 1 || details[0] != m {
+	var details []map[string]any
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &details) != nil || len(details) != 1 ||
+		details[0]["ID"] != float64(m.ID) || details[0]["Started"] != float64(m.Started) ||
+		details[0]["Outcome"] != "success" || details[0]["Tokens"] != float64(1250) {
 		t.Fatalf("message details: %d %s", w.Code, w.Body)
+	}
+	for _, field := range []string{"Preview", "Thread", "Turn", "TurnRequests", "TurnFailures", "TurnKinds"} {
+		if _, ok := details[0][field]; ok {
+			t.Errorf("message detail repeats timeline field %s", field)
+		}
 	}
 }
 
