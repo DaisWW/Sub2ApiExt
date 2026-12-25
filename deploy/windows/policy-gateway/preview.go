@@ -255,7 +255,7 @@ func previewText(text string) snippet {
 const (
 	credentialName  = `(?:\b(?:[\w-]*(?:password(?:_hash)?|passwd|pwd|token|secret|private[_-]?key|api[ \t_-]*key|cookie|session[_-]?id)|(?:proxy-)?authorization|dsn|cred(?:ential)?s?)\b|密码|口令|密钥|令牌)`
 	privateKeyBlock = `-+BEGIN [a-z0-9 ]*PRIVATE KEY-+(?s:.*?)(?:-+END [a-z0-9 ]*PRIVATE KEY-+|\z)`
-	credentialValue = `(?:` + privateKeyBlock + `|"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;&\x60，。；、！？]+)`
+	credentialValue = `(?:` + privateKeyBlock + `|"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|\x60+[^\x60]*(?:\x60+|\z)|[^\s,;&\x60，。；、！？]+)`
 )
 
 // Capture only the value to replace. Standalone keys have no label, so mask the whole match.
@@ -263,9 +263,9 @@ var previewCredential = regexp.MustCompile(`(?i)` +
 	privateKeyBlock + `|data:[^\s,]*;base64,[a-z0-9+/=_-]+|` +
 	`\b(?:set-)?cookie[ \t]*:[ \t]*([^\r\n]+)|` +
 	`[a-z][a-z0-9+.-]*://([^\s/?#]+)@|([^\s/:@]+:[^\s/@]+)@|` +
-	`(?:\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+|\bbearer\s+|` + credentialName + `["']?\s*[:=：]\s*)(` + credentialValue + `)|` +
+	`(?:\b(?:proxy-)?authorization(?:\s*[:=]\s*|\s+)(?:bearer|basic|token)\s+|\bbearer\s+|` + credentialName + `["']?\s*[:=：]\s*(?:bearer\s+)?)(` + credentialValue + `)|` +
 	`\bsk-[a-z0-9_-]{5,}|(?:gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-|eyJ)[a-z0-9_.-]{6,}|[a-z0-9_+/=-]{32,}|` +
-	credentialName + `(?:\s*[是为]\s*|[ \t]+(?:is[ \t]+)?)(?P<spoken>` + credentialValue + `)`)
+	credentialName + `(?:\s*[是为]\s*|[ \t]+(?:is[ \t]+)?)(?:bearer\s+)?(?P<spoken>` + credentialValue + `)`)
 
 // Allow common questions and usage terms in prose, never in explicit assignments.
 var spokenValue = previewCredential.SubexpIndex("spoken")
