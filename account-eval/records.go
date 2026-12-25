@@ -25,6 +25,7 @@ type requestLog struct {
 	lost, gatewayLost atomic.Uint64
 	stop              context.CancelFunc
 	workers           sync.WaitGroup
+	pendingInputs     map[string]incomingRecord // guarded by mu, never persisted without an owner
 }
 
 // Published as one immutable snapshot so readers cannot mix settings from two saves.
@@ -71,24 +72,30 @@ func openRecords(ctx context.Context, path, socket string, pg *sql.DB) (*request
 		db.Close()
 		return nil, err
 	}
+	if err = initOwnerRetries(ctx, db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	var cfg recordSettings
 	if err = db.QueryRowContext(ctx, "SELECT enabled,days FROM settings WHERE id=1").Scan(&cfg.enabled, &cfg.days); err != nil {
 		db.Close()
 		return nil, err
 	}
 	loop, cancel := context.WithCancel(ctx)
-	s := &requestLog{db: db, pg: pg, stop: cancel}
+	s := &requestLog{db: db, pg: pg, stop: cancel, pendingInputs: make(map[string]incomingRecord)}
 	s.settings.Store(&cfg)
 	queue := make(chan incomingRecord, 256)
-	s.workers.Add(2)
+	s.workers.Add(3)
 	go func() { defer s.workers.Done(); s.receive(loop, socket, queue) }()
 	go func() { defer s.workers.Done(); s.consume(loop, queue) }()
+	go func() { defer s.workers.Done(); s.retryOwners(loop) }()
 	return s, nil
 }
 
 func (s *requestLog) close() {
 	s.stop()
 	s.workers.Wait()
+	clear(s.pendingInputs)
 	s.db.Close()
 }
 
@@ -120,6 +127,9 @@ func (s *requestLog) configure(ctx context.Context, enabled bool, days int64) er
 	next := recordSettings{enabled: enabled, days: days, acceptFrom: current.acceptFrom}
 	if enabled && !current.enabled {
 		next.acceptFrom = time.Now().UnixMilli()
+	}
+	if !enabled {
+		clear(s.pendingInputs)
 	}
 	s.settings.Store(&next)
 	return nil
@@ -303,7 +313,7 @@ func (s *requestLog) owners(ctx context.Context, ids []string) (map[string]reque
 	return out, rows.Err()
 }
 
-// save compacts records awaiting one more lookup into the front of batch.
+// save compacts the next immediate lookup into the front of batch.
 func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomingRecord, error) {
 	if !s.settings.Load().enabled {
 		return nil, nil
@@ -315,8 +325,12 @@ func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomi
 		}
 	}
 	users, err := s.owners(ctx, ids)
+	if err != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	// On a temporary lookup failure use the same masked retry path as a miss.
 	if err != nil {
-		return nil, err
+		users = nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -331,28 +345,50 @@ func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomi
 		return nil, err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO requests(started,rid,uid,username,key_id,key_name,thread,turn,kind,preview,model,account,tokens,cost,outcome,status,duration) VALUES(?,nullif(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rid) DO NOTHING`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO requests(started,rid,uid,username,key_id,key_name,thread,turn,kind,preview,model,account,tokens,cost,outcome,status,duration,owner_due) VALUES(?,nullif(?,''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rid) DO NOTHING`)
 	if err != nil {
 		return nil, err
 	}
 	defer stmt.Close()
+	var waiting []incomingRecord
 	retry := batch[:0]
 	for _, r := range batch {
 		if r.Started < cutoff || r.Started > latest {
 			continue
 		}
 		u := users[r.ID]
+		var due any
+		input := r
 		if u.user == 0 {
 			if r.ID != "" && !r.retried {
 				r.retried = true
 				retry = append(retry, r)
 				continue
 			}
+			if r.ID != "" {
+				due = r.Started + r.Duration + ownerFirstDelay.Milliseconds()
+			}
 			r.Preview, r.Thread, r.Turn = "", "", ""
 		}
-		if _, err := stmt.ExecContext(ctx, r.Started, r.ID, u.user, u.name, u.key, u.keyName, r.Thread, r.Turn, r.Kind, r.Preview, u.model, u.account, u.tokens, u.cost, r.Outcome, r.Status, r.Duration); err != nil {
+		res, err := stmt.ExecContext(ctx, r.Started, r.ID, u.user, u.name, u.key, u.keyName, r.Thread, r.Turn, r.Kind, r.Preview, u.model, u.account, u.tokens, u.cost, r.Outcome, r.Status, r.Duration, due)
+		if err != nil {
 			return nil, err
 		}
+		if due != nil && (input.Preview != "" || input.Thread != "") && len(s.pendingInputs)+len(waiting) < maxPendingInputs {
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if n == 1 {
+				waiting = append(waiting, input)
+			}
+		}
 	}
-	return retry, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	for _, input := range waiting {
+		s.pendingInputs[input.ID] = input
+	}
+	return retry, nil
 }

@@ -30,7 +30,7 @@ func seedConversations(t *testing.T, s *requestLog) {
 		{1, "林一", "a", "user", "再测一下冷启动", "success", 200},
 		{1, "林一", "a", "skipped", "", "success", 200},
 	} {
-		_, err := s.db.ExecContext(context.Background(), `INSERT INTO requests VALUES(NULL,?,NULL,?,?,2,'工作',?,'',?,?,'gpt-6.3','通用渠道',1250,0.023,?,?,1204)`, time.Now().Add(time.Duration(i-7)*time.Minute).UnixMilli(), row.id, row.name, strings.Repeat(row.thread, 32), row.kind, row.prompt, row.outcome, row.status)
+		_, err := s.db.ExecContext(context.Background(), `INSERT INTO requests VALUES(NULL,?,NULL,?,?,2,'工作',?,'',?,?,'gpt-6.3','通用渠道',1250,0.023,?,?,1204,NULL)`, time.Now().Add(time.Duration(i-7)*time.Minute).UnixMilli(), row.id, row.name, strings.Repeat(row.thread, 32), row.kind, row.prompt, row.outcome, row.status)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestRecordTimelineCursorAndUnknownThread(t *testing.T) {
 	}
 	defer s.close()
 	now := time.Now().UnixMilli()
-	const insert = `INSERT INTO requests VALUES(NULL,?,NULL,7,'同名',2,'工作',?,'','user',?,'gpt','渠道',2,0,'success',200,1)`
+	const insert = `INSERT INTO requests VALUES(NULL,?,NULL,7,'同名',2,'工作',?,'','user',?,'gpt','渠道',2,0,'success',200,1,NULL)`
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -372,7 +372,7 @@ func TestRecordUserDirectory(t *testing.T) {
 	search("已删除")
 	search("%' OR 1=1 --")
 	seedConversations(t, s)
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO requests SELECT NULL,started,NULL,0,'',key_id,key_name,'','','unassigned','',model,account,tokens,cost,outcome,status,duration FROM requests LIMIT 1`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO requests SELECT NULL,started,NULL,0,'',key_id,key_name,'','','unassigned','',model,account,tokens,cost,outcome,status,duration,NULL FROM requests LIMIT 1`); err != nil {
 		t.Fatal(err)
 	}
 	search("", 0, 1, 2, 3)
@@ -385,7 +385,8 @@ func TestRecordUserDirectory(t *testing.T) {
 	search("#0")
 }
 
-func TestRequestOwnerJoin(t *testing.T) {
+func testOwnerDB(t *testing.T) *sql.DB {
+	t.Helper()
 	dsn := os.Getenv("EVAL_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("requires isolated PostgreSQL")
@@ -394,7 +395,7 @@ func TestRequestOwnerJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pg.Close()
+	t.Cleanup(func() { pg.Close() })
 	pg.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
@@ -413,6 +414,196 @@ func TestRequestOwnerJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return pg
+}
+
+// Stop the workers so these checks can advance the schedule without sleeping.
+func openOwnerTestLog(t *testing.T, path string, pg *sql.DB) *requestLog {
+	t.Helper()
+	s, err := openRecords(context.Background(), path, path+".sock", pg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stop()
+	s.workers.Wait()
+	return s
+}
+
+func TestDelayedOwnerSchedule(t *testing.T) {
+	ctx := context.Background()
+	pg := testOwnerDB(t)
+	s := openOwnerTestLog(t, t.TempDir()+"/r.db", pg)
+	defer s.close()
+	if err := s.configure(ctx, true, 7); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UnixMilli()
+	const id = "00000000-0000-0000-0000-000000000007"
+	const conflict = "00000000-0000-0000-0000-000000000004"
+	const thread = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	input := incomingRecord{ID: id, Started: start, Duration: 45000, Thread: thread, Turn: thread, Preview: "original", Kind: "user", Outcome: "interrupted", Status: 200, retried: true}
+	end := start + input.Duration
+	duplicate, ambiguous, missing := input, input, input
+	duplicate.Preview = "duplicate"
+	ambiguous.ID, missing.ID = conflict, ""
+	if _, err := s.save(ctx, []incomingRecord{input, duplicate, ambiguous, missing}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(at int64, want int) {
+		t.Helper()
+		batch, err := s.dueOwners(ctx, end+at, s.settings.Load().cutoff())
+		if err != nil || len(batch) != want {
+			t.Fatalf("at %dms due=%d, want %d: %v", at, len(batch), want, err)
+		}
+	}
+	for _, at := range []int64{10000, 30000, 120000} {
+		check(at-1, 0)
+		check(at, 2)
+		items, err := s.timeline(ctx, 0, nil, nil)
+		if err != nil || len(items) != 3 {
+			t.Fatalf("unexpected unassigned rows: %d %v", len(items), err)
+		}
+		for _, item := range items {
+			if item.Thread != "" || item.Turn != "" || item.Preview != "" {
+				t.Fatal("unconfirmed input persisted")
+			}
+		}
+		if at == 120000 {
+			if _, err := pg.ExecContext(ctx, `INSERT INTO usage_logs VALUES('client:00000000-0000-0000-0000-000000000007',2,4,5,'late',40,2,0.2,now())`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.resolveOwners(ctx, end+at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(300000, 0)
+	if len(s.pendingInputs) != 0 {
+		t.Fatal("completed or exhausted preview retained")
+	}
+	items, err := s.timeline(ctx, 2, nil, nil)
+	if err != nil || len(items) != 1 || items[0].Preview != "original" || items[0].Turn != thread || items[0].Started != start || items[0].Outcome != "interrupted" || items[0].Cost != 0.2 {
+		t.Fatal("late match changed input, identity, outcome or cost")
+	}
+	items, err = s.timeline(ctx, 0, nil, nil)
+	if err != nil || len(items) != 2 {
+		t.Fatal("conflict or missing request ID was assigned")
+	}
+}
+
+func TestOwnerCacheLimitAndDisable(t *testing.T) {
+	ctx := context.Background()
+	pg := testOwnerDB(t)
+	s := openOwnerTestLog(t, t.TempDir()+"/r.db", pg)
+	defer s.close()
+	if err := s.configure(ctx, true, 7); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().UnixMilli()
+	batch := make([]incomingRecord, maxPendingInputs+1)
+	for i := range batch {
+		batch[i] = incomingRecord{ID: fmt.Sprintf("10000000-0000-0000-0000-%012d", i), Started: start, Kind: "user", Preview: "volatile", Outcome: "interrupted", retried: true}
+	}
+	last := batch[len(batch)-1].ID
+	if _, err := s.save(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.pendingInputs) != maxPendingInputs {
+		t.Fatal("input cache did not respect capacity")
+	}
+	if err := s.configure(ctx, false, 7); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.pendingInputs) != 0 {
+		t.Fatal("disable retained private inputs")
+	}
+	if _, err := pg.ExecContext(ctx, `INSERT INTO usage_logs VALUES($1,1,3,5,'delayed',1,2,0.1,now())`, "client:"+last); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.resolveOwners(ctx, start+120000); err != nil {
+		t.Fatal(err)
+	}
+	due, err := s.dueOwners(ctx, start+120000, s.settings.Load().cutoff())
+	if err != nil || len(due) != ownerBatchSize || due[0].id != batch[0].ID {
+		t.Fatal("disabled retry moved the queue or ignored batch limit")
+	}
+	if err := s.configure(ctx, true, 7); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(batch); i += ownerBatchSize {
+		if err := s.resolveOwners(ctx, start+120000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := s.timeline(ctx, 1, nil, nil)
+	if err != nil || len(items) != 1 || items[0].Preview != "" || items[0].Kind != "skipped_unassigned" {
+		t.Fatal("saturated cache blocked ownership recovery or restored discarded text")
+	}
+}
+
+func TestOwnerRecoveryAcrossUpgrade(t *testing.T) {
+	ctx := context.Background()
+	pg := testOwnerDB(t)
+	path := t.TempDir() + "/r.db"
+	s := openOwnerTestLog(t, path, pg)
+	if err := s.configure(ctx, true, 7); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the previous schema and the old masked record format.
+	now := time.Now().UnixMilli()
+	_, err := s.db.ExecContext(ctx, `DROP INDEX requests_owner_due;
+ ALTER TABLE requests DROP COLUMN owner_due;
+ INSERT INTO requests VALUES
+ (1,?,'00000000-0000-0000-0000-000000000001',0,'',0,'','','','unassigned','','','',0,0,'interrupted',200,500),
+ (2,?,'00000000-0000-0000-0000-000000000002',0,'',0,'','','','unassigned','','','',0,0,'failed',502,200),
+ (3,?,'00000000-0000-0000-0000-000000000003',0,'',0,'','','','unassigned','','','',0,0,'failed',502,200)`, now-180000, now-8*86400000, now-180000)
+	s.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = openOwnerTestLog(t, path, pg)
+	var expiredAt int64
+	if err := s.db.QueryRowContext(ctx, "SELECT started FROM requests WHERE id=2").Scan(&expiredAt); err != nil || expiredAt != now-8*86400000 {
+		t.Fatalf("legacy row age = %d ms, want eight days: %v", now-expiredAt, err)
+	}
+	if err := s.resolveOwners(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.timeline(ctx, 1, nil, nil)
+	if err != nil || len(items) != 1 || items[0].ID != 1 || items[0].Kind != "skipped_unassigned" || items[0].Preview != "" || items[0].Thread != "" || items[0].Tokens != 23 || items[0].Cost != 0.1 {
+		t.Fatal("legacy recovery lost usage, invented input or duplicated request")
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE uid<>0").Scan(&n); err != nil || n != 1 {
+		t.Fatal("expired row recovered")
+	}
+	input := incomingRecord{ID: "00000000-0000-0000-0000-000000000008", Started: now, Kind: "user", Preview: "volatile", Outcome: "success", retried: true}
+	if _, err := s.save(ctx, []incomingRecord{input}); err != nil {
+		t.Fatal(err)
+	}
+	s.close()
+	s = openOwnerTestLog(t, path, pg)
+	defer s.close()
+	if _, err := pg.ExecContext(ctx, `INSERT INTO usage_logs VALUES('client:00000000-0000-0000-0000-000000000008',2,4,5,'after restart',1,2,0.1,now())`); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.dueOwners(ctx, now+10000, s.settings.Load().cutoff())
+	if err != nil || len(batch) != 1 || batch[0].id != input.ID {
+		t.Fatal("restart lost a pending request or reopened a completed retry")
+	}
+	if err := s.resolveOwners(ctx, now+10000); err != nil {
+		t.Fatal(err)
+	}
+	items, err = s.timeline(ctx, 2, nil, nil)
+	if err != nil || len(items) != 1 || items[0].Preview != "" || items[0].Kind != "skipped_unassigned" || items[0].Tokens != 3 {
+		t.Fatal("restart did not preserve masked attribution")
+	}
+}
+
+func TestRequestOwnerJoin(t *testing.T) {
+	pg := testOwnerDB(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	dir := t.TempDir()
 	addr := dir + "/r.sock"
 	s, err := openRecords(ctx, dir+"/r.db", addr, pg)
@@ -439,7 +630,7 @@ func TestRequestOwnerJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sender.Close()
-	for _, i := range []int{1, 1, 2, 3, 5} {
+	for _, i := range []int{1, 1, 2, 3, 5, 6} {
 		_, err = fmt.Fprintf(sender, `{"ID":"00000000-0000-0000-0000-%012d","Thread":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","Kind":"user","Preview":"synthetic","Started":%d,"Outcome":"success"}`, i, time.Now().UnixMilli())
 		if err != nil {
 			t.Fatal(err)
@@ -466,18 +657,36 @@ func TestRequestOwnerJoin(t *testing.T) {
 		if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&total); err != nil {
 			t.Fatal(err)
 		}
-		if total == 4 {
+		if total == 5 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if total != 4 {
+	if total != 5 {
 		t.Fatalf("join: %d, lost=%d", total, s.lost.Load())
+	}
+	// This usage is published after both immediate checks. The original
+	// record must become attributable without a second upload.
+	if _, err = pg.ExecContext(ctx, `INSERT INTO usage_logs VALUES('client:00000000-0000-0000-0000-000000000006',1,3,5,'late',40,2,0.2,now())`); err != nil {
+		t.Fatal(err)
+	}
+	var uid int64
+	for i := 0; i < 110; i++ {
+		if err = s.db.QueryRowContext(ctx, "SELECT uid FROM requests WHERE rid='00000000-0000-0000-0000-000000000006'").Scan(&uid); err != nil {
+			t.Fatal(err)
+		}
+		if uid == 1 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if uid != 1 {
+		t.Fatal("late usage did not resolve the masked request")
 	}
 	for uid, name := range []string{"", "A", "B"} {
 		want := 1
 		if uid == 1 {
-			want = 2
+			want = 3
 		}
 		var invalid int
 		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM requests WHERE uid=? AND username<>?", uid, name).Scan(&invalid); err != nil || invalid != 0 {
@@ -486,6 +695,9 @@ func TestRequestOwnerJoin(t *testing.T) {
 		items, err := s.timeline(ctx, int64(uid), nil, nil)
 		if err != nil || len(items) != want || uid == 1 && (items[0].Tokens != 23 || items[0].Model != "gpt") || uid == 2 && items[0].KeyName != "two" {
 			t.Fatalf("lookup: %+v %v", items, err)
+		}
+		if uid == 1 && (items[2].Preview != "synthetic" || items[2].Thread == "" || items[2].Tokens != 42 || items[2].Cost != 0.2) {
+			t.Fatal("late owner did not recover the current preview and usage")
 		}
 		if uid == 0 && (items[0].Preview != "" || items[0].Thread != "" || items[0].Kind != "user") {
 			t.Fatalf("unidentified user leaked input: %+v", items)

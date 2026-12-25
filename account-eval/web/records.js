@@ -8,6 +8,7 @@ const recordKinds = {
   skipped: '摘要未记录 · 旧记录原因不可追溯',
   unassigned: '旧记录原因不可追溯',
   skipped_too_large: '请求体超出 2 MiB 限制',
+  skipped_unassigned: '已补回用户归属，原输入摘要未保留',
   skipped_busy: '采集缓冲繁忙',
   skipped_incomplete: '请求体未完整读取',
   skipped_encoding: '压缩格式不支持',

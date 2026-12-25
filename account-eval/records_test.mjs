@@ -108,6 +108,19 @@ test('unknown summary reasons are visible and user errors summarize above the ti
   assert.match(text(events[2]), /自动续跑 · 没有新用户输入/);
 });
 
+test('a recovered legacy request has an owner but no invented prompt', async () => {
+  const page = recordPage((path, query) => {
+    if (path === 'records') return { days: 7, enabled: true };
+    if (query.View === 'users') return [user(1)];
+    if (query.View === 'conversations') return [];
+    return [{ ...record(1, '', ''), Kind: 'skipped_unassigned' }];
+  });
+  await page.start();
+  const detail = text(page.$('#record-detail'));
+  assert.match(detail, /已补回用户归属，原输入摘要未保留/);
+  assert.doesNotMatch(detail, /用户未关联|用户文本已识别|提问1/);
+});
+
 test('unassigned requests keep only the safe classification reason visible', async () => {
   const page = recordPage((path, query) => {
     if (path === 'records') return { days: 7, enabled: true };
