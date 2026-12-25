@@ -63,7 +63,95 @@ test('ArrowUp from the search field selects the last user option', async () => {
   assert.equal(page.$('#record-user-search').attributes['aria-activedescendant'], 'record-user-option-2');
 });
 
-test('the default user timeline keeps interleaved conversations in chronological order', async () => {
+const messages = (page) => page.$('#record-detail').children.filter((node) => node.tag === 'article');
+const showRaw = (page) => page.$('#record-title').children.at(-1).children[1].onclick();
+const message = (id) => ({ ...record(id), Kind: 'user', Count: 1, Success: 1, Failed: 0, Interrupted: 0, Cost: 0.023, Tokens: 1250 });
+
+test('user inputs are primary, sensitive input stays hidden and details load only on expansion', async () => {
+  const calls = [];
+  const page = recordPage((path, query) => {
+    calls.push(query);
+    if (query.View === 'conversations') return [];
+    if (query.View === 'messages') return [
+      { ...message(1), Count: 4, Failed: 1, Interrupted: 1 },
+      { ...message(2), Thread: 'b', Kind: 'redacted' },
+    ];
+    return [{ ...record(1), Kind: 'user' }, { ...record(3), Kind: 'skipped_too_large', Outcome: 'failed', Status: 413 }];
+  });
+  await page.selectRecordUser(user(1));
+  assert.deepEqual(calls.map((q) => q.View), ['conversations', 'messages']);
+  const [first, second] = messages(page);
+  assert.match(text(first), /提问1.*4 次请求.*成功 1.*失败 1.*中断 1.*未知 1/);
+  assert.match(text(first), /可关联费用 \$0\.02300 · 1,250 tokens/);
+  assert.match(text(second), /敏感输入已隐藏/);
+  assert.doesNotMatch(text(second), /提问2/);
+  const details = first.children.at(-1);
+  assert.equal(!!details.open, false);
+  details.open = true;
+  await details.ontoggle();
+  assert.deepEqual(calls.at(-1), { View: 'requests', UID: 1, Message: { Started: 1001, ID: 1 }, After: null });
+  assert.match(text(details), /请求体超出 2 MiB 限制.*HTTP 413/);
+  assert.doesNotMatch(text(details), /提问1|提问3/);
+  details.open = false;
+  await details.ontoggle();
+  details.open = true;
+  await details.ontoggle();
+  assert.equal(calls.length, 3);
+});
+
+test('message pages and request pages have independent cursors and limit rendered rows', async () => {
+  const calls = [];
+  const page = recordPage((path, query) => {
+    calls.push(query);
+    if (query.View === 'conversations') return [];
+    if (query.View === 'messages') return query.After ? [message(41)] : Array.from({ length: 41 }, (_, i) => message(i + 1));
+    return query.After ? [record(101)] : Array.from({ length: 101 }, (_, i) => record(i + 1));
+  });
+  await page.selectRecordUser(user(1));
+  assert.equal(messages(page).length, 40);
+  const details = messages(page)[0].children.at(-1);
+  details.open = true;
+  await details.ontoggle();
+  const [, body, pager] = details.children;
+  assert.equal(body.children.length, 100);
+  await pager.children.at(-1).onclick();
+  assert.deepEqual(calls.at(-1).After, { Started: 1100, ID: 100 });
+  assert.equal(body.children.length, 1);
+  await page.$('#detail-pages').children.at(-1).onclick();
+  assert.deepEqual(calls.at(-1).After, { Started: 1040, ID: 40 });
+  assert.equal(messages(page).length, 1);
+  await showRaw(page);
+  assert.equal(calls.at(-1).After, null);
+  assert.equal(calls.at(-1).View, undefined);
+});
+
+test('detail retry, user switch and permission revocation do not leak an old response', async () => {
+  let finish, attempts = 0;
+  const page = recordPage((path, query) => {
+    if (query.View === 'conversations') return [];
+    if (query.View === 'messages') return [message(query.UID)];
+    if (++attempts === 1) return { status: 503 };
+    if (attempts === 2) return new Promise((resolve) => { finish = resolve; });
+    return { status: 403 };
+  });
+  await page.selectRecordUser(user(1));
+  const old = messages(page)[0].children.at(-1);
+  old.open = true;
+  await old.ontoggle();
+  const retry = old.children[1].children[0].onclick();
+  await page.selectRecordUser(user(2));
+  finish([{ ...record(1), Model: 'old-model' }]);
+  await retry;
+  assert.doesNotMatch(text(old), /old-model/);
+  assert.match(text(page.$('#record-detail')), /提问2/);
+  const current = messages(page)[0].children.at(-1);
+  current.open = true;
+  await current.ontoggle();
+  assert.equal(page.$('#workbench').hidden, true);
+  assert.equal(messages(page).length, 0);
+});
+
+test('the raw user timeline keeps interleaved conversations in chronological order', async () => {
   const calls = [];
   const page = recordPage((path, query) => {
     calls.push(query);
@@ -78,15 +166,16 @@ test('the default user timeline keeps interleaved conversations in chronological
     ];
   });
   await page.start();
-  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  await showRaw(page);
+  const events = messages(page);
   assert.deepEqual(events.map((node) => node.attributes['data-id']), [1, 2, 3, 4]);
   assert.match(text(page.$('#record-title')), /用户1 #1.*全部对话/);
   assert.equal(calls.at(-1).Thread, undefined);
   assert.match(text(events[0]), /本轮 2 次请求/);
   assert.match(text(events[0]), /未提取 1（输入格式暂不支持 1）/);
   assert.match(text(events[1]), /本轮 3 次请求/);
-  assert.doesNotMatch(text(events[2]), /本轮共/);
-  assert.doesNotMatch(text(events[3]), /本轮共/);
+  assert.doesNotMatch(text(events[2]), /本轮 /);
+  assert.doesNotMatch(text(events[3]), /本轮 /);
 });
 
 test('unknown summary reasons are visible and user errors summarize above the timeline', async () => {
@@ -101,7 +190,8 @@ test('unknown summary reasons are visible and user errors summarize above the ti
     ];
   });
   await page.start();
-  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  await showRaw(page);
+  const events = messages(page);
   assert.match(text(page.$('#record-detail')), /3 次请求 · 成功 1 · 失败 1 · 中断 1/);
   assert.match(text(events[0]), /输入格式暂不支持/);
   assert.match(text(events[1]), /请求体超出 2 MiB 限制/);
@@ -112,10 +202,12 @@ test('a recovered legacy request has an owner but no invented prompt', async () 
   const page = recordPage((path, query) => {
     if (path === 'records') return { days: 7, enabled: true };
     if (query.View === 'users') return [user(1)];
-    if (query.View === 'conversations') return [];
+    if (query.View === 'conversations' || query.View === 'messages') return [];
     return [{ ...record(1, '', ''), Kind: 'skipped_unassigned' }];
   });
   await page.start();
+  assert.match(text(page.$('#record-detail')), /未识别到用户消息.*全部请求/);
+  await showRaw(page);
   const detail = text(page.$('#record-detail'));
   assert.match(detail, /已补回用户归属，原输入摘要未保留/);
   assert.doesNotMatch(detail, /用户未关联|用户文本已识别|提问1/);
@@ -134,7 +226,7 @@ test('unassigned requests keep only the safe classification reason visible', asy
   await page.start();
   assert.match(text(page.$('#record-list')), /可关联费用 \$0\.05678 · 1,234 tokens/);
   assert.match(text(page.$('#record-list')), /用户未关联 · 用户输入 1 · 自动续跑 0 · 敏感隐藏 0 · 未提取 1/);
-  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  const events = messages(page);
   assert.match(text(events[0]), /用户未关联 · 输入格式暂不支持/);
   assert.match(text(events[1]), /用户未关联 · 用户文本已识别/);
   assert.doesNotMatch(text(page.$('#record-detail')), /提问1|对话 a/);
@@ -160,7 +252,7 @@ test('a delayed settings refresh cannot restore access after it is revoked', asy
 test('switching users discards delayed conversations and timeline responses', async () => {
   const pending = [];
   const page = recordPage((path, query) => {
-    if (query.UID === 1) return new Promise((resolve) => pending.push(() => resolve(query.View ? [{ Thread: 'a', First: 1, Latest: 2 }] : [record(1)])));
+    if (query.UID === 1) return new Promise((resolve) => pending.push(() => resolve(query.View === 'conversations' ? [{ Thread: 'a', First: 1, Latest: 2 }] : [record(1)])));
     if (query.View === 'conversations') return [];
     return [record(2, 'b', '第二个用户')];
   });
@@ -199,12 +291,49 @@ test('timeline paging uses the final visible cursor and keeps only one page in t
     return query.After ? [record(101), record(102)] : Array.from({ length: 101 }, (_, i) => record(i + 1));
   });
   await page.selectRecordUser(user(1));
+  await showRaw(page);
   assert.equal(page.$('#record-detail').children.filter((node) => node.tag === 'article').length, 100);
-  await page.showTimeline(1);
+  await page.$('#detail-pages').children.at(-1).onclick();
   assert.deepEqual(queries[1].After, { Started: 1100, ID: 100 });
   assert.equal(page.$('#record-detail').children.filter((node) => node.tag === 'article').length, 2);
-  await page.showTimeline(0);
+  await page.$('#detail-pages').children[0].onclick();
   assert.equal(queries[2].After, null);
+});
+
+test('raw view survives conversation navigation and refresh but resets for another user', async () => {
+  const calls = [];
+  const page = recordPage((path, query) => {
+    if (path === 'records') return { enabled: true, days: 7 };
+    if (query.View === 'users') return [user(1), user(2)];
+    if (query.View === 'conversations') return [];
+    calls.push(query);
+    return [];
+  });
+  await page.start();
+  await showRaw(page);
+  await page.selectConversation({ Thread: 'a' });
+  assert.equal(calls.at(-1).Thread, 'a');
+  assert.equal(calls.at(-1).View, undefined);
+  await page.$('#record-refresh').onclick();
+  assert.equal(calls.at(-1).View, undefined);
+  await page.selectRecordUser(user(2));
+  assert.equal(calls.at(-1).View, 'messages');
+});
+
+test('a failed timeline leaves a working retry and ignores stale failures', async () => {
+  let finish, attempts = 0;
+  const page = recordPage((path, query) => {
+    if (query.View === 'conversations') return [];
+    if (query.UID === 1) return new Promise((resolve) => { finish = resolve; });
+    if (++attempts === 1) return { status: 503 };
+    return [message(2)];
+  });
+  const pending = page.selectRecordUser(user(1));
+  await page.selectRecordUser(user(2));
+  await page.$('#record-detail').children[0].onclick();
+  finish({ status: 503 });
+  await pending;
+  assert.match(text(page.$('#record-detail')), /提问2/);
 });
 
 test('an unassigned thread is distinct from the complete user timeline', async () => {

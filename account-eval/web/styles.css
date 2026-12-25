@@ -51,7 +51,7 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px clamp(20px, 3vw, 48px) 6
 .page-tabs button.active::after { transform: scaleX(1); }
 .tab { display: none; }
 .tab.active { display: block; }
-.record-user-picker { position: relative; width: min(100%, 360px); }
+.record-user-picker { position: relative; margin-bottom: 20px; }
 .record-user-picker > label { margin: 0; }
 .record-user-input { position: relative; }
 .record-user-input input { padding-right: 48px; }
@@ -88,6 +88,24 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px clamp(20px, 3vw, 48px) 6
 .record-prompt { margin: 10px 0 0; color: var(--text); font-size: 14px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
 .record-event details { margin: 10px 0 0; padding: 6px 10px; }
 .record-event .hint { overflow-wrap: anywhere; }
+#record-title { justify-content: flex-start; }
+.record-modes { display: flex; gap: 3px; margin-left: auto; padding: 3px; background: var(--bg); border-radius: 9px; }
+.record-modes button { min-height: 30px; padding: 4px 12px; border: 0; font-size: 12px; }
+.record-modes button[aria-pressed=true] { background: var(--mint-quiet); color: var(--mint); font-weight: 650; }
+.record-guide { margin: 0 0 8px; font-size: 12px; color: var(--muted); }
+.record-message { margin-left: 4px; padding-block: 12px; }
+.record-message::before { top: 21px; background: var(--mint); }
+.record-message .record-prompt { margin: 8px 0; font-size: 15px; }
+.record-usage { margin-left: auto; font-variant-numeric: tabular-nums; }
+.record-message details { padding: 0; margin: 0; background: transparent; border: 0; }
+.record-message summary { width: fit-content; max-width: 100%; padding: 4px 0; color: var(--blue); font-size: 12px; font-weight: 600; }
+.record-message summary span { display: inline-block; margin-left: 14px; font-weight: 500; }
+.record-requests { max-height: 340px; overflow: auto; margin-top: 6px; border-radius: 8px; background: var(--bg); }
+.record-request { display: grid; grid-template-columns: auto auto 1fr; gap: 3px 12px; padding: 10px 12px; font-size: 12px; overflow-wrap: anywhere; color: var(--soft); }
+.record-request + .record-request { border-top: 1px solid var(--line); }
+.record-request small { grid-column: 1 / -1; font-size: 11px; }
+.record-request time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.record-message .row:not(:empty) { justify-content: space-between; margin-top: 8px; }
 .record-failed { color: var(--red); }
 .record-interrupted { color: var(--amber); }
 .record-success { color: var(--mint); }
@@ -95,6 +113,9 @@ main { max-width: 1640px; margin: 0 auto; padding: 20px clamp(20px, 3vw, 48px) 6
 @media (max-width: 820px) {
   .record-columns { display: block; }
   #record-list { max-height: 32vh; }
+  .record-usage { flex-basis: 100%; }
+  .record-request { grid-template-columns: auto 1fr; }
+  .record-request span:last-of-type { grid-column: 1 / -1; }
 }
 
 h2 { margin: 0 0 18px; font-size: 17px; font-weight: 700; }

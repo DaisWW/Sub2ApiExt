@@ -16,15 +16,17 @@
     </div>
     <p class="hint">请先告知使用者。每次最多保留 200 字，识别到凭据时隐藏整条输入。关闭后停止采集，已有记录按保留期自动清理。仅管理员可查看。</p>
   </form>
-  <div class="panel">
-    <div class="record-user-picker">
-      <label for="record-user-search">用户</label>
-      <div class="record-user-input"><input id="record-user-search" type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" aria-controls="record-user-options" placeholder="搜索用户名或用户 ID" maxlength="80"><button id="record-user-toggle" aria-label="展开用户列表">⌄</button></div>
-      <div id="record-user-options" role="listbox" aria-label="选择用户" hidden></div>
-    </div>
-  </div>
   <div class="record-columns">
-    <aside class="panel"><div class="heading"><h2>对话框</h2><small>最近活跃优先</small></div><button id="record-all" class="record-item" aria-pressed="true">全部对话 · 用户时间线</button><div id="record-list"></div><div id="record-pages" class="row"></div></aside>
+    <aside class="panel">
+      <div class="record-user-picker">
+        <label for="record-user-search">用户</label>
+        <div class="record-user-input"><input id="record-user-search" type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" aria-controls="record-user-options" placeholder="搜索用户名或用户 ID" maxlength="80"><button id="record-user-toggle" aria-label="展开用户列表">⌄</button></div>
+        <div id="record-user-options" role="listbox" aria-label="选择用户" hidden></div>
+      </div>
+      <div class="heading"><h2>对话框</h2><small>最近活跃优先</small></div>
+      <button id="record-all" class="record-item" aria-pressed="true">全部对话 · 用户时间线</button>
+      <div id="record-list"></div><div id="record-pages" class="row"></div>
+    </aside>
     <section class="panel"><div id="record-title" class="heading"><h2>请选择用户</h2></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></section>
   </div>
 </div>
