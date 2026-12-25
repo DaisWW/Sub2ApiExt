@@ -71,11 +71,13 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 		Thread     *string
 		Page       int
 		After      *recordCursor
+		Message    *recordCursor
 	}
 	if !decode(w, r, &q) {
 		return
 	}
-	if q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || q.UID != nil && *q.UID < 0 ||
+	if q.Message != nil && q.View != "requests" ||
+		q.Page < 0 || q.Page > 100000 || len(q.User) > 256 || q.UID != nil && *q.UID < 0 ||
 		q.Thread != nil && *q.Thread != "" && !validID.MatchString(*q.Thread) ||
 		q.After != nil && (q.After.Started < 0 || q.After.ID < 1) {
 		bad(w, 400, "筛选条件无效")
@@ -90,6 +92,10 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 		data, err = s.records.users(ctx, q.User)
 	case q.View == "conversations" && q.UID != nil:
 		data, err = s.records.conversations(ctx, *q.UID, q.Page)
+	case q.View == "messages" && q.UID != nil && *q.UID > 0:
+		data, err = s.records.messages(ctx, *q.UID, q.Thread, q.After)
+	case q.View == "requests" && q.UID != nil && *q.UID > 0 && q.Message != nil && q.Message.ID > 0 && q.Message.Started > 0 && q.Thread == nil:
+		data, err = s.records.messageRequests(ctx, *q.UID, *q.Message, q.After)
 	case q.View == "" && q.UID != nil:
 		data, err = s.records.timeline(ctx, *q.UID, q.Thread, q.After)
 	default:
@@ -162,8 +168,81 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]
 	return items, rows.Err()
 }
 
-func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]requestDetail, error) {
-	cutoff := s.settings.Load().cutoff()
+type messageSummary struct {
+	recordCursor
+	Count, Success, Failed, Interrupted, Tokens int64
+	Cost                                        float64
+	Thread, Kind, Preview                       string
+}
+
+const messageInput = "kind IN ('user','redacted')"
+
+// Requests finish out of order. The input itself is included, the next input
+// in the same turn is excluded, even when both started in the same millisecond.
+const messageRange = `r.thread=p.thread AND r.turn=p.turn
+ AND (r.started,r.id)>=(p.started,p.id) AND (r.started,r.id)<(p.next_start,p.next_id)`
+
+func (s *requestLog) messages(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]messageSummary, error) {
+	where, args := recordScope(uid, s.settings.Load().cutoff(), thread, after)
+	// Find the next input before paging. Only materialize requests in the
+	// selected turns and time range. Inputs without a turn count themselves.
+	rows, err := s.db.QueryContext(ctx, `WITH page AS MATERIALIZED (
+ SELECT id,started,thread,turn,
+ lead(started,1,9223372036854775807) OVER w next_start,lead(id) OVER w next_id
+ FROM requests WHERE `+where+` AND `+messageInput+`
+ WINDOW w AS (PARTITION BY thread,turn ORDER BY started,id)
+ ORDER BY started,id LIMIT 41
+ ), members AS MATERIALIZED (
+ SELECT id,started,thread,turn,outcome,tokens,cost FROM requests
+ WHERE uid=?1 AND started BETWEEN (SELECT min(started) FROM page) AND (SELECT max(next_start) FROM page)
+ AND (thread,turn) IN (SELECT thread,turn FROM page WHERE thread<>'' AND turn<>'')
+ UNION ALL
+ SELECT m.id,m.started,m.thread,m.turn,m.outcome,m.tokens,m.cost
+ FROM page p JOIN requests m ON m.id=p.id WHERE p.thread='' OR p.turn=''
+ )
+ SELECT p.id,p.started,p.thread,m.kind,m.preview,count(*),
+ sum(r.outcome='success'),sum(r.outcome='failed'),sum(r.outcome='interrupted'),sum(r.tokens),sum(r.cost)
+ FROM page p JOIN members r ON `+messageRange+`
+ JOIN requests m ON m.id=p.id GROUP BY p.id ORDER BY p.started,p.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []messageSummary{}
+	for rows.Next() {
+		var m messageSummary
+		if err := rows.Scan(&m.ID, &m.Started, &m.Thread, &m.Kind, &m.Preview, &m.Count, &m.Success, &m.Failed, &m.Interrupted, &m.Tokens, &m.Cost); err != nil {
+			return nil, err
+		}
+		items = append(items, m)
+	}
+	return items, rows.Err()
+}
+
+func (s *requestLog) messageRequests(ctx context.Context, uid int64, message recordCursor, after *recordCursor) ([]requestDetail, error) {
+	// A purge can free an ID for reuse. Resolve the original input by both
+	// cursor fields and find its boundary independently of the detail cursor.
+	query := `WITH page AS MATERIALIZED (
+ SELECT a.id,a.started,a.thread,a.turn,ifnull(n.started,9223372036854775807) next_start,n.id next_id
+ FROM requests a LEFT JOIN requests n ON n.id=(
+ SELECT id FROM requests WHERE uid=a.uid AND thread=a.thread AND turn=a.turn
+ AND (started,id)>(a.started,a.id) AND ` + messageInput + ` ORDER BY started,id LIMIT 1)
+ WHERE a.uid=? AND a.started>=? AND a.id=? AND a.started=? AND a.` + messageInput + `
+ ) ` + requestColumns + `
+ FROM page p JOIN requests r ON ` + messageRange + `
+ WHERE r.uid=?1 AND (r.id=p.id OR (p.thread<>'' AND p.turn<>''))`
+	args := []any{uid, s.settings.Load().cutoff(), message.ID, message.Started}
+	if after != nil {
+		query += " AND (r.started,r.id)>(?,?)"
+		args = append(args, after.Started, after.ID)
+	}
+	return s.requestPage(ctx, query, args)
+}
+
+const requestColumns = `SELECT r.id,r.started,r.duration,r.key_id,r.key_name,r.tokens,r.cost,r.status,
+ r.kind,r.preview,r.model,r.account,r.outcome,r.thread,r.turn`
+
+func recordScope(uid, cutoff int64, thread *string, after *recordCursor) (string, []any) {
 	where := "uid=? AND started>=?"
 	args := []any{uid, cutoff}
 	if thread != nil {
@@ -174,8 +253,11 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 		where += " AND (started,id)>(?,?)"
 		args = append(args, after.Started, after.ID)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id,started,duration,key_id,key_name,tokens,cost,status,kind,preview,model,account,outcome,thread,turn
- FROM requests WHERE `+where+` ORDER BY started,id LIMIT 101`, args...)
+	return where, args
+}
+
+func (s *requestLog) requestPage(ctx context.Context, query string, args []any) ([]requestDetail, error) {
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY r.started,r.id LIMIT 101", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -188,10 +270,14 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 		}
 		items = append(items, v)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+	return items, rows.Err()
+}
+
+func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, after *recordCursor) ([]requestDetail, error) {
+	cutoff := s.settings.Load().cutoff()
+	where, args := recordScope(uid, cutoff, thread, after)
+	items, err := s.requestPage(ctx, requestColumns+" FROM requests r WHERE "+where, args)
+	if err != nil {
 		return nil, err
 	}
 	type turnKey struct{ thread, turn string }

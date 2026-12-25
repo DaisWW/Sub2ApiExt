@@ -260,6 +260,153 @@ func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
 	}
 }
 
+func TestRecordMessages(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := openRecords(ctx, dir+"/r.db", dir+"/r.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	now := time.Now().UnixMilli()
+	a, b := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	add := func(start int64, uid int, thread, turn, kind, preview, outcome string) int64 {
+		t.Helper()
+		res, err := s.db.ExecContext(ctx, `INSERT INTO requests VALUES(NULL,?,NULL,?,'',2,'',?,?,?,?,'','',3,0.1,?,200,1,NULL)`,
+			start, uid, thread, turn, kind, preview, outcome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	expired := add(now-8*86400000, 7, a, "t", "user", "expired", "success")
+	add(now-1, 7, a, "t", "skipped", "", "failed")
+	// The first input finished after the follow-up and has a larger ID.
+	second := add(now+1, 7, a, "t", "user", "same", "interrupted")
+	first := add(now, 7, a, "t", "user", "same", "success")
+	other := add(now, 7, b, "t", "user", "other", "success")
+	add(now, 8, a, "t", "user", "private", "success")
+	orphan := add(now, 7, a, "another", "continuation", "", "failed")
+	add(now, 7, a, "t", "skipped_too_large", "", "failed")
+	add(now+1, 7, a, "t", "continuation", "", "success")
+	hidden := add(now+1, 7, a, "t", "redacted", "", "success")
+	add(now+1, 7, a, "t", "continuation", "", "unknown")
+	add(now+1, 7, a, "", "user", "no turn", "success")
+	add(now+1, 7, a, "", "continuation", "", "success")
+	add(now+1, 7, "", "t", "user", "no thread", "success")
+	add(now+1, 7, "", "t", "continuation", "", "success")
+
+	items, err := s.messages(ctx, 7, nil, nil)
+	if err != nil || len(items) != 6 || items[0].ID != first || items[1].ID != other || items[2].ID != second ||
+		items[3].ID != hidden || items[3].Kind != "redacted" || items[3].Preview != "" {
+		t.Fatalf("input ordering: %+v %v", items, err)
+	}
+	for i, count := range []int64{2, 1, 2, 2, 1, 1} {
+		m := items[i]
+		if m.Count != count || m.Tokens != count*3 || math.Abs(m.Cost-float64(count)*0.1) > 1e-9 {
+			t.Errorf("wrong totals: %+v", m)
+		}
+		details, err := s.messageRequests(ctx, 7, m.recordCursor, nil)
+		if err != nil || int64(len(details)) != count || details[0].ID != m.ID {
+			t.Fatalf("wrong members for %d: %+v %v", i, details, err)
+		}
+	}
+	if items[0].Failed != 1 || items[0].Success != 1 || items[2].Interrupted != 1 || items[3].Success != 1 {
+		t.Fatalf("mixed outcomes: %+v", items)
+	}
+	for _, anchor := range []recordCursor{{Started: now - 8*86400000, ID: expired}, {Started: now, ID: orphan}} {
+		if details, err := s.messageRequests(ctx, 7, anchor, nil); err != nil || len(details) != 0 {
+			t.Fatalf("invalid anchor %+v: %+v %v", anchor, details, err)
+		}
+	}
+	filtered, err := s.messages(ctx, 7, &b, nil)
+	if err != nil || len(filtered) != 1 || filtered[0].ID != other || filtered[0].Count != 1 {
+		t.Fatalf("wrong thread: %+v %v", filtered, err)
+	}
+	if details, err := s.messageRequests(ctx, 8, items[0].recordCursor, nil); err != nil || len(details) != 0 {
+		t.Fatalf("cross-user details: %+v %v", details, err)
+	}
+}
+
+func TestRecordMessageAfterPurge(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := openRecords(ctx, dir+"/r.db", dir+"/r.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	const insert = `INSERT INTO requests VALUES(NULL,?,NULL,7,'',0,'','','','user',?,'','',1,0,'success',200,1,NULL)`
+	now := time.Now().UnixMilli()
+	if _, err := s.db.ExecContext(ctx, insert, now-48*3600000, "old"); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.messages(ctx, 7, nil, nil)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("missing input: %+v %v", items, err)
+	}
+	m := items[0]
+	if err := s.configure(ctx, false, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.purge(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, insert, now, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if details, err := s.messageRequests(ctx, 7, m.recordCursor, nil); err != nil || len(details) != 0 {
+		t.Fatalf("expired input returned another message: %+v %v", details, err)
+	}
+}
+
+func TestRecordMessagePaging(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	s, err := openRecords(ctx, dir+"/r.db", dir+"/r.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.close()
+	thread := strings.Repeat("a", 32)
+	_, err = s.db.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<450)
+ INSERT INTO requests SELECT i,?,NULL,7,'',0,'',?,'t',
+ CASE WHEN i BETWEEN 301 AND 340 OR i=450 THEN 'user' ELSE 'skipped' END,
+ '', '', '',1,0,'success',200,1,NULL FROM seq`, time.Now().UnixMilli(), thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.messages(ctx, 7, &thread, nil)
+	if err != nil || len(items) != 41 || items[0].ID != 301 || items[39].Count != 110 {
+		t.Fatalf("wrong message page: %+v %v", items, err)
+	}
+	m := items[39]
+	items, err = s.messages(ctx, 7, &thread, &m.recordCursor)
+	if err != nil || len(items) != 1 || items[0].ID != 450 || items[0].Count != 1 {
+		t.Fatalf("next input: %+v %v", items, err)
+	}
+	details, err := s.messageRequests(ctx, 7, m.recordCursor, nil)
+	if err != nil || len(details) != 101 || details[0].ID != 340 {
+		t.Fatalf("first detail page: %d %v", len(details), err)
+	}
+	details, err = s.messageRequests(ctx, 7, m.recordCursor, &recordCursor{Started: details[99].Started, ID: details[99].ID})
+	if err != nil || len(details) != 10 || details[0].ID != 440 || details[9].ID != 449 {
+		t.Fatalf("last detail page: %+v %v", details, err)
+	}
+	// A late owner lookup can insert a new message before an existing detail cursor.
+	if _, err := s.db.ExecContext(ctx, "UPDATE requests SET kind='redacted' WHERE id=400"); err != nil {
+		t.Fatal(err)
+	}
+	details, err = s.messageRequests(ctx, 7, m.recordCursor, &recordCursor{Started: m.Started, ID: 439})
+	if err != nil || len(details) != 0 {
+		t.Fatalf("cursor escaped the updated boundary: %+v %v", details, err)
+	}
+}
+
 func TestRecordAdmin(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		role := "user"
@@ -277,6 +424,14 @@ func TestRecordAdmin(t *testing.T) {
 	defer s.close()
 	seedConversations(t, s)
 	h := (&Server{records: s, gateway: &Gateway{base: up.URL, client: up.Client()}}).handler()
+	request := func(method, path, who, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/account-eval/api/records"+path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+who)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
 	for _, tc := range []struct {
 		method, path, who, body string
 		want                    int
@@ -291,20 +446,34 @@ func TestRecordAdmin(t *testing.T) {
 		{"POST", "/search", "admin-test", `{"Thread":"bad","UID":1}`, 400},
 		{"POST", "/search", "admin-test", `{"View":"conversations","UID":1}`, 200},
 		{"POST", "/search", "admin-test", `{"UID":1}`, 200},
+		{"POST", "/search", "user-test", `{"View":"messages","UID":1}`, 403},
+		{"POST", "/search", "admin-test", `{"View":"messages","UID":0}`, 400},
+		{"POST", "/search", "user-test", `{"View":"requests","UID":1,"Message":{"ID":1,"Started":1}}`, 403},
+		{"POST", "/search", "admin-test", `{"UID":1,"Message":{"ID":1,"Started":1}}`, 400},
+		{"POST", "/search", "admin-test", `{"View":"requests","UID":1,"Message":{"ID":1}}`, 400},
+		{"POST", "/search", "admin-test", `{"View":"requests","UID":1}`, 400},
+		{"POST", "/search", "admin-test", `{"View":"requests","UID":0,"Message":{"ID":1,"Started":1}}`, 400},
 		{"POST", "/search", "admin-test", `{"UID":-1}`, 400},
 		{"POST", "/search", "admin-test", `{"UID":1,"Since":20,"Until":10}`, 400},
 		{"POST", "/search", "admin-test", `{"UID":1,"After":{"Started":1,"ID":0}}`, 400},
 		{"POST", "/search", "admin-test", `{"View":"users","Keyword":"unused"}`, 400},
 		{"POST", "/search", "admin-test", "{}", 400},
 	} {
-		r := httptest.NewRequest(tc.method, "/account-eval/api/records"+tc.path, strings.NewReader(tc.body))
-		r.Header.Set("Authorization", "Bearer "+tc.who)
-		r.Header.Set("Content-Type", "application/json")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		w := request(tc.method, tc.path, tc.who, tc.body)
 		if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("%s %d %s", tc.path, w.Code, w.Body)
 		}
+	}
+	w := request("POST", "/search", "admin-test", `{"View":"messages","UID":1}`)
+	var messages []recordCursor
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &messages) != nil || len(messages) != 4 {
+		t.Fatalf("message list: %d %s", w.Code, w.Body)
+	}
+	m := messages[0]
+	w = request("POST", "/search", "admin-test", fmt.Sprintf(`{"View":"requests","UID":1,"Message":{"Started":%d,"ID":%d}}`, m.Started, m.ID))
+	var details []recordCursor
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &details) != nil || len(details) != 1 || details[0] != m {
+		t.Fatalf("message details: %d %s", w.Code, w.Body)
 	}
 }
 
