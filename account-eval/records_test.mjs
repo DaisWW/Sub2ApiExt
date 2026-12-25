@@ -76,7 +76,8 @@ test('user inputs are primary, sensitive input stays hidden and details load onl
       { ...message(1), Count: 4, Failed: 1, Interrupted: 1 },
       { ...message(2), Thread: 'b', Kind: 'redacted' },
     ];
-    return [{ ...record(1), Kind: 'user' }, { ...record(3), Kind: 'skipped_too_large', Outcome: 'failed', Status: 413 }];
+    return [{ ID: 1, Started: 1001, Kind: 'user', Outcome: 'success' },
+      { ID: 3, Started: 1003, Kind: 'skipped_too_large', Outcome: 'failed', Status: 413, Duration: 2 }];
   });
   await page.selectRecordUser(user(1));
   assert.deepEqual(calls.map((q) => q.View), ['conversations', 'messages']);
@@ -117,12 +118,33 @@ test('message pages and request pages have independent cursors and limit rendere
   await pager.children.at(-1).onclick();
   assert.deepEqual(calls.at(-1).After, { Started: 1100, ID: 100 });
   assert.equal(body.children.length, 1);
+  await pager.children[0].onclick();
+  assert.equal(calls.at(-1).After, null);
+  assert.equal(body.children.length, 100);
   await page.$('#detail-pages').children.at(-1).onclick();
   assert.deepEqual(calls.at(-1).After, { Started: 1040, ID: 40 });
   assert.equal(messages(page).length, 1);
   await showRaw(page);
   assert.equal(calls.at(-1).After, null);
   assert.equal(calls.at(-1).View, undefined);
+});
+
+test('leaving a message page discards errors from its pending details', async () => {
+  let finish;
+  const page = recordPage((path, query) => {
+    if (query.View === 'conversations') return [];
+    if (query.View === 'messages') return query.After ? [message(41)] : Array.from({ length: 41 }, (_, i) => message(i + 1));
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  await page.selectRecordUser(user(1));
+  const details = messages(page)[0].children.at(-1);
+  details.open = true;
+  const pending = details.ontoggle();
+  await page.$('#detail-pages').children.at(-1).onclick();
+  finish({ status: 503 });
+  await pending;
+  assert.equal(page.$('#notice').hidden, true);
+  assert.match(text(page.$('#record-detail')), /提问41/);
 });
 
 test('detail retry, user switch and permission revocation do not leak an old response', async () => {
@@ -302,20 +324,26 @@ test('timeline paging uses the final visible cursor and keeps only one page in t
 
 test('raw view survives conversation navigation and refresh but resets for another user', async () => {
   const calls = [];
+  let directoryReads = 0;
   const page = recordPage((path, query) => {
     if (path === 'records') return { enabled: true, days: 7 };
-    if (query.View === 'users') return [user(1), user(2)];
+    if (query.View === 'users') {
+      directoryReads++;
+      return [user(1), user(2)];
+    }
     if (query.View === 'conversations') return [];
     calls.push(query);
     return [];
   });
   await page.start();
   await showRaw(page);
-  await page.selectConversation({ Thread: 'a' });
+  await page.selectConversation('a');
   assert.equal(calls.at(-1).Thread, 'a');
   assert.equal(calls.at(-1).View, undefined);
   await page.$('#record-refresh').onclick();
+  assert.equal(calls.at(-1).Thread, 'a');
   assert.equal(calls.at(-1).View, undefined);
+  assert.equal(directoryReads, 1);
   await page.selectRecordUser(user(2));
   assert.equal(calls.at(-1).View, 'messages');
 });
@@ -338,11 +366,15 @@ test('a failed timeline leaves a working retry and ignores stale failures', asyn
 
 test('an unassigned thread is distinct from the complete user timeline', async () => {
   const queries = [];
-  const page = recordPage((path, query) => { queries.push(query); return []; });
+  const page = recordPage((path, query) => {
+    queries.push(query);
+    return query.View === 'conversations' ? [{ Thread: '', First: 1, Latest: 2 }] : [];
+  });
   await page.selectRecordUser(user(1));
-  await page.selectConversation({ Thread: '' });
+  await page.$('#record-list').children[0].onclick();
   assert.equal(queries.at(-1).Thread, '');
-  await page.selectConversation(null);
+  assert.equal(page.$('#record-all').attributes['aria-pressed'], 'false');
+  await page.$('#record-all').onclick();
   assert.equal(queries.at(-1).Thread, undefined);
 });
 
