@@ -14,6 +14,20 @@ import (
 
 type snippet struct{ text, kind string }
 
+const (
+	previewUser         = "user"
+	previewContinuation = "continuation"
+	previewRedacted     = "redacted"
+	previewTooLarge     = "skipped_too_large"
+	previewCaptureBusy  = "skipped_busy"
+	previewIncomplete   = "skipped_incomplete"
+	previewEncoding     = "skipped_encoding"
+	previewDecode       = "skipped_decode"
+	previewInvalidJSON  = "skipped_invalid_json"
+	previewUnrecognized = "skipped_unrecognized"
+	previewNoText       = "skipped_no_text"
+)
+
 type previewParser struct{ z *zstd.Decoder }
 
 func (p *previewParser) close() {
@@ -23,14 +37,13 @@ func (p *previewParser) close() {
 }
 
 func (p *previewParser) parse(data []byte, encoding string) snippet {
-	skip := snippet{kind: "skipped"}
 	var reader io.Reader
 	switch encoding {
 	case "", "identity":
 	case "gzip":
 		gz, err := gzip.NewReader(bytes.NewReader(data))
 		if err != nil {
-			return skip
+			return snippet{kind: previewDecode}
 		}
 		defer gz.Close()
 		reader = gz
@@ -38,36 +51,64 @@ func (p *previewParser) parse(data []byte, encoding string) snippet {
 		if p.z == nil {
 			z, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(8<<20))
 			if err != nil {
-				return skip
+				return snippet{kind: previewDecode}
 			}
 			p.z = z
 		}
 		if p.z.Reset(bytes.NewReader(data)) != nil {
-			return skip
+			return snippet{kind: previewDecode}
 		}
 		defer p.z.Reset(nil)
 		reader = p.z
 	default:
-		return skip
+		return snippet{kind: previewEncoding}
 	}
 	if reader != nil {
 		raw, err := io.ReadAll(io.LimitReader(reader, maxCapture+1))
-		if err != nil || len(raw) > maxCapture {
-			return skip
+		if len(raw) > maxCapture {
+			return snippet{kind: previewTooLarge}
+		}
+		if err != nil {
+			return snippet{kind: previewDecode}
 		}
 		data = raw
 	}
-	var payload struct{ Input, Messages snippet }
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return snippet{kind: previewInvalidJSON}
+	}
+	if data[0] != '{' {
+		if !json.Valid(data) {
+			return snippet{kind: previewInvalidJSON}
+		}
+		return snippet{kind: previewUnrecognized}
+	}
+	var payload struct{ Input, Messages json.RawMessage }
 	if json.Unmarshal(data, &payload) != nil {
-		return skip
+		return snippet{kind: previewInvalidJSON}
 	}
-	if payload.Input.kind != "" {
-		return payload.Input
+	foundInput := false
+	kind := previewNoText
+	for _, raw := range [...]json.RawMessage{payload.Input, payload.Messages} {
+		if len(raw) == 0 {
+			continue
+		}
+		foundInput = true
+		var input snippet
+		if json.Unmarshal(raw, &input) != nil {
+			return snippet{kind: previewUnrecognized}
+		}
+		if input.kind == previewUser || input.kind == previewContinuation || input.kind == previewRedacted {
+			return input
+		}
+		if input.kind == previewUnrecognized {
+			kind = previewUnrecognized
+		}
 	}
-	if payload.Messages.kind != "" {
-		return payload.Messages
+	if foundInput {
+		return snippet{kind: kind}
 	}
-	return skip
+	return snippet{kind: previewUnrecognized}
 }
 
 // Only the final item belongs to this request. Looking back for a user
@@ -114,9 +155,12 @@ func lastItem(data []byte) []byte {
 }
 
 func lastInput(data []byte) snippet {
-	skip := snippet{kind: "skipped"}
+	data = bytes.TrimSpace(data)
 	if len(data) == 0 {
-		return skip
+		return snippet{kind: previewNoText}
+	}
+	if bytes.Equal(data, []byte("null")) {
+		return snippet{kind: previewNoText}
 	}
 	if data[0] == '"' {
 		return userContent(data)
@@ -126,45 +170,60 @@ func lastInput(data []byte) snippet {
 		Content    json.RawMessage
 	}
 	if json.Unmarshal(data, &item) != nil {
-		return skip
+		return snippet{kind: previewUnrecognized}
 	}
 	if item.Role == "user" && (item.Type == "" || item.Type == "message") {
 		return userContent(item.Content)
 	}
 	if item.Role == "assistant" || item.Role == "tool" || strings.HasSuffix(item.Type, "_output") {
-		return snippet{kind: "continuation"}
+		return snippet{kind: previewContinuation}
 	}
-	return skip
+	if item.Role != "" && item.Role != "user" && item.Type == "" {
+		return snippet{kind: previewNoText}
+	}
+	return snippet{kind: previewUnrecognized}
 }
 
 func userContent(data []byte) snippet {
-	skip := snippet{kind: "skipped"}
 	if len(data) == 0 {
-		return skip
+		return snippet{kind: previewNoText}
+	}
+	data = bytes.TrimSpace(data)
+	if bytes.Equal(data, []byte("null")) {
+		return snippet{kind: previewNoText}
 	}
 	var text string
 	if data[0] == '[' {
 		parts := json.NewDecoder(bytes.NewReader(data))
 		if _, err := parts.Token(); err != nil {
-			return skip
+			return snippet{kind: previewUnrecognized}
 		}
 		for parts.More() {
 			var part struct{ Type, Text string }
 			if parts.Decode(&part) != nil {
-				return skip
+				return snippet{kind: previewUnrecognized}
 			}
 			switch part.Type {
 			case "tool_result":
-				return snippet{kind: "continuation"}
+				return snippet{kind: previewContinuation}
 			case "input_text", "text":
 				if s := inputText(part.Text); s != "" {
 					text = s
 				}
 			}
 		}
+	} else if data[0] == '{' {
+		var part struct{ Type, Text string }
+		if json.Unmarshal(data, &part) != nil {
+			return snippet{kind: previewUnrecognized}
+		}
+		if part.Type != "input_text" && part.Type != "text" {
+			return snippet{kind: previewNoText}
+		}
+		text = inputText(part.Text)
 	} else {
 		if json.Unmarshal(data, &text) != nil {
-			return skip
+			return snippet{kind: previewUnrecognized}
 		}
 		text = inputText(text)
 	}
@@ -189,17 +248,17 @@ func previewText(text string) snippet {
 		}
 	}
 	if text == "" {
-		return snippet{kind: "skipped"}
+		return snippet{kind: previewNoText}
 	}
 	if sensitive.MatchString(text) || credentialHint.MatchString(text) {
-		return snippet{kind: "redacted"}
+		return snippet{kind: previewRedacted}
 	}
 	end := 0
 	for i := 0; i < 200 && end < len(text); i++ {
 		_, n := utf8.DecodeRuneInString(text[end:])
 		end += n
 	}
-	return snippet{kind: "user", text: strings.Clone(text[:end])}
+	return snippet{kind: previewUser, text: strings.Clone(text[:end])}
 }
 
 var credentialHint = regexp.MustCompile(`(?i)\b(?:password|passwd|password_hash|authorization|proxy-authorization|dsn|cred(?:ential)?s?|secret|token|cookie|sessionid|access[_-]?token|refresh[_-]?token)\b|(?:^|[\s"'])\w*(?:secret|private[_-]?key|password|passwd|token|cookie|pwd)\s*(?:["']?\s*[:=]|为|是|：|\s+)\s*\S+`)

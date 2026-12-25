@@ -30,18 +30,22 @@ func TestLatestInput(t *testing.T) {
 		{`{"messages":[{"role":"user","content":"旧问题"},{"role":"tool","content":"stdout"}]}`, "", "continuation"},
 		{`{"input":[{"role":"user","content":"旧问题"},{"type":"function_call_output","output":"tool"}]}`, "", "continuation"},
 		{`{"messages":[{"role":"user","content":[{"type":"tool_result","content":"result"}]}]}`, "", "continuation"},
-		{`{"input":"# AGENTS.md instructions for project"}`, "", "skipped"},
-		{`{"input":"Bearer synthetic"}`, "", "redacted"},
-		{`{"input":"password example"}`, "", "redacted"},
-		{`{"input":"https://name:pass@example.org"}`, "", "redacted"},
-		{`{"input":"sk-synthetic-value"}`, "", "redacted"},
-		{`{"input":[]}`, "", "skipped"},
-		{`{"input":[{"role":"user","content":[] }]}`, "", "skipped"},
+		{`{"input":"# AGENTS.md instructions for project"}`, "", previewNoText},
+		{`{"input":"Bearer synthetic"}`, "", previewRedacted},
+		{`{"input":"password example"}`, "", previewRedacted},
+		{`{"input":"https://name:pass@example.org"}`, "", previewRedacted},
+		{`{"input":"sk-synthetic-value"}`, "", previewRedacted},
+		{`{"input":[]}`, "", previewNoText},
+		{`{"input":[{"role":"user","content":[] }]}`, "", previewNoText},
 		{`{"input":[{"role":"user","content":[{"type":"text","text":"本轮输入"},{"type":"input_text","text":"<environment_context>忽略"}]}]}`, "本轮输入", "user"},
-		{`{"input":"<system-reminder>## My request: 不应记录"}`, "", "skipped"},
-		{`{"input":"## My request: <system-reminder>忽略"}`, "", "skipped"},
-		{`{"input":"` + strings.Repeat("测", 200) + ` password=example"}`, "", "redacted"},
+		{`{"input":"<system-reminder>## My request: 不应记录"}`, "", previewNoText},
+		{`{"input":"## My request: <system-reminder>忽略"}`, "", previewNoText},
+		{`{"input":"` + strings.Repeat("测", 200) + ` password=example"}`, "", previewRedacted},
 		{`{"input":"简单测试"}`, "简单测试", "user"},
+		{`{"input":{"unexpected":"shape"}}`, "", previewUnrecognized},
+		{`{"INPUT":"大小写兼容"}`, "大小写兼容", "user"},
+		{`{"input":null}`, "", previewNoText},
+		{`{"input":[{"role":"user","content":{"type":"text","text":"对象内容"}}]}`, "对象内容", "user"},
 		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"历史"},`, 32) + `{"type":"text","text":"当前"}]}]}`, "当前", "user"},
 		{`{"messages":[{"role":"user","content":[` + strings.Repeat(`{"type":"text","text":"上下文"},`, 32) + `{"type":"tool_result"}]}]}`, "", "continuation"},
 		{`{"input":"# Files mentioned by the user:\nexample.txt\n## My request:\n请看一下"}`, "请看一下", "user"},
@@ -119,8 +123,29 @@ func TestCompressedPreviewLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := p.parse(buf.Bytes(), "gzip")
-		if n > maxCapture && got.kind != "skipped" || n <= maxCapture && got.kind != "user" {
+		if n > maxCapture && got.kind != previewTooLarge || n <= maxCapture && got.kind != previewUser {
 			t.Fatalf("gzip size %d: %s", n, got.kind)
+		}
+	}
+}
+
+func TestPreviewFailureReasons(t *testing.T) {
+	var p previewParser
+	defer p.close()
+	for _, tc := range []struct{ body, encoding, want string }{
+		{`{"prompt":"legacy format"}`, "", previewUnrecognized},
+		{`{"input":`, "", previewInvalidJSON},
+		{"not JSON", "", previewInvalidJSON},
+		{"", "", previewInvalidJSON},
+		{`{"input":""}`, "", previewNoText},
+		{`{"input":null}`, "", previewNoText},
+		{`{"input":123}`, "", previewUnrecognized},
+		{`{"input":"hello"}`, "br", previewEncoding},
+		{"not gzip", "gzip", previewDecode},
+		{"[]", "", previewUnrecognized},
+	} {
+		if got := p.parse([]byte(tc.body), tc.encoding); got.kind != tc.want {
+			t.Errorf("encoding=%q body=%q got %q, want %q", tc.encoding, tc.body, got.kind, tc.want)
 		}
 	}
 }
@@ -241,10 +266,11 @@ func TestCaptureHandoff(t *testing.T) {
 	for _, tc := range []struct {
 		payload string
 		limit   int64
+		kind    string
 	}{
-		{`{"input":"complete"}`, 100},
-		{`{"input":"partial"}`, 5},
-		{strings.Repeat("x", maxCapture+1), maxCapture + 1},
+		{`{"input":"complete"}`, 100, previewIncomplete},
+		{`{"input":"partial"}`, 5, previewIncomplete},
+		{strings.Repeat("x", maxCapture+1), maxCapture + 1, previewTooLarge},
 	} {
 		r := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(tc.payload))
 		r.ContentLength = -1
@@ -263,11 +289,49 @@ func TestCaptureHandoff(t *testing.T) {
 				t.Fatal("lost payload or completion channel")
 			}
 			s.recycle(job.data)
-		} else if len(s.inputs) != 0 || len(result.preview) != 1 || (<-result.preview).kind != "skipped" {
+		} else if len(s.inputs) != 0 || len(result.preview) != 1 || (<-result.preview).kind != tc.kind {
 			t.Fatal("incomplete body published")
 		}
 		if len(s.buffers) != cap(s.buffers) {
 			t.Fatal("leaked capture buffer")
+		}
+	}
+}
+
+func TestCaptureReasonWhenBusyOrTooLarge(t *testing.T) {
+	s := newRecorder()
+	for range cap(s.buffers) {
+		<-s.buffers
+	}
+	r := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"input":"hello"}`))
+	trace := s.observe(httptest.NewRecorder(), r)
+	trace.finish(r.Context())
+	if got := <-s.results; got.Kind != previewCaptureBusy {
+		t.Fatalf("busy capture reason = %q", got.Kind)
+	}
+
+	r = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(""))
+	r.ContentLength = maxCapture + 1
+	trace = s.observe(httptest.NewRecorder(), r)
+	trace.finish(r.Context())
+	if got := <-s.results; got.Kind != previewTooLarge {
+		t.Fatalf("large capture reason = %q", got.Kind)
+	}
+}
+
+func TestCaptureReasonForEmptyBody(t *testing.T) {
+	for _, tc := range []struct{ encoding, want string }{
+		{"", previewInvalidJSON},
+		{"gzip", previewDecode},
+		{"br", previewEncoding},
+	} {
+		s := newRecorder()
+		r := httptest.NewRequest("POST", "/v1/responses", nil)
+		r.Header.Set("Content-Encoding", tc.encoding)
+		trace := s.observe(httptest.NewRecorder(), r)
+		trace.finish(r.Context())
+		if got := <-s.results; got.Kind != tc.want {
+			t.Errorf("encoding %q empty body reason = %q, want %q", tc.encoding, got.Kind, tc.want)
 		}
 	}
 }

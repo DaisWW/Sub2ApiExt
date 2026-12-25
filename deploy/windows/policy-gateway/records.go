@@ -153,8 +153,12 @@ func (c *capture) Read(p []byte) (int, error) {
 	if buf == nil {
 		return n, err
 	}
-	if n > cap(buf)-len(buf) || (err != nil && err != io.EOF) {
-		c.discard()
+	if n > cap(buf)-len(buf) {
+		c.discard(previewTooLarge)
+		return n, err
+	}
+	if err != nil && err != io.EOF {
+		c.discard(previewIncomplete)
 		return n, err
 	}
 	c.job.data = append(buf, p[:n]...)
@@ -168,14 +172,14 @@ func (c *capture) Read(p []byte) (int, error) {
 func (c *capture) finish() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.discard()
+	c.discard(previewIncomplete)
 }
 
-func (c *capture) discard() {
+func (c *capture) discard(kind string) {
 	if c.job.data != nil {
 		c.pool.recycle(c.job.data)
 		c.job.data = nil
-		c.job.ready <- snippet{kind: "skipped"}
+		c.job.ready <- snippet{kind: kind}
 	}
 }
 
@@ -206,7 +210,7 @@ func correlation(values ...string) string {
 
 func (s *recorder) observe(w http.ResponseWriter, r *http.Request) *observedResponse {
 	now := time.Now()
-	v := record{Started: now.UnixMilli(), Kind: "skipped"}
+	v := record{Started: now.UnixMilli(), Kind: previewCaptureBusy}
 	var meta struct {
 		Thread string `json:"thread_id"`
 		Turn   string `json:"turn_id"`
@@ -218,6 +222,18 @@ func (s *recorder) observe(w http.ResponseWriter, r *http.Request) *observedResp
 	v.Turn = correlation(meta.Turn)
 	t := &observedResponse{ResponseWriter: w, pool: s, start: now, record: v}
 	if r.ContentLength > maxCapture {
+		t.record.Kind = previewTooLarge
+		return t
+	}
+	if r.ContentLength == 0 {
+		switch strings.ToLower(r.Header.Get("Content-Encoding")) {
+		case "", "identity":
+			t.record.Kind = previewInvalidJSON
+		case "gzip", "zstd":
+			t.record.Kind = previewDecode
+		default:
+			t.record.Kind = previewEncoding
+		}
 		return t
 	}
 	select {

@@ -9,8 +9,10 @@ import (
 )
 
 type conversation struct {
-	Thread, Preview                string
-	First, Latest, Count, Failures int64
+	Thread, Preview                              string
+	First, Latest, Count, Failures, Tokens       int64
+	Cost                                         float64
+	UserInputs, Continuations, Redacted, Skipped int64
 }
 
 type recordUser struct {
@@ -25,6 +27,7 @@ type recordCursor struct {
 type requestDetail struct {
 	ID, Started, Duration, KeyID, Tokens                          int64
 	TurnRequests, TurnFailures                                    int64
+	TurnKinds                                                     map[string]int64
 	Status                                                        int
 	Cost                                                          float64
 	Kind, Preview, Model, Account, KeyName, Outcome, Thread, Turn string
@@ -136,11 +139,14 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]
 	rows, err := s.db.QueryContext(ctx, `WITH matched AS NOT MATERIALIZED (
  SELECT * FROM requests WHERE uid=? AND started>=?
  ), groups AS (
- SELECT thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures
+ SELECT thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures,
+ sum(tokens) tokens,sum(cost) cost,
+ sum(kind='user') user_inputs,sum(kind='continuation') continuations,sum(kind='redacted') redacted,
+ sum(kind='skipped' OR kind LIKE 'skipped_%') skipped
  FROM matched GROUP BY thread ORDER BY latest DESC,thread LIMIT 41 OFFSET ?)
- SELECT g.thread,g.first,g.latest,g.n,g.failures,
- coalesce((SELECT substr(preview,1,64) FROM matched r WHERE r.thread=g.thread AND r.preview<>'' ORDER BY started,id LIMIT 1),'')
- FROM groups g ORDER BY latest DESC,thread`, uid, s.settings.Load().cutoff(), page*40)
+ SELECT g.thread,g.first,g.latest,g.n,g.failures,g.tokens,g.cost,g.user_inputs,g.continuations,g.redacted,g.skipped,
+	coalesce((SELECT substr(r.preview,1,64) FROM matched r WHERE r.thread=g.thread AND r.preview<>'' ORDER BY r.started,r.id LIMIT 1),'')
+ FROM groups g ORDER BY g.latest DESC,g.thread`, uid, s.settings.Load().cutoff(), page*40)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +154,7 @@ func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]
 	items := []conversation{}
 	for rows.Next() {
 		var v conversation
-		if err := rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Preview); err != nil {
+		if err := rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Tokens, &v.Cost, &v.UserInputs, &v.Continuations, &v.Redacted, &v.Skipped, &v.Preview); err != nil {
 			return nil, err
 		}
 		items = append(items, v)
@@ -207,26 +213,37 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 		placeholders = append(placeholders, "(thread=? AND turn=?)")
 		countsArgs = append(countsArgs, turn.thread, turn.turn)
 	}
-	countQuery := `SELECT thread,turn,count(*),sum(outcome IN ('failed','interrupted'))
+	countQuery := `SELECT thread,turn,kind,count(*),sum(outcome IN ('failed','interrupted'))
  FROM requests WHERE uid=? AND started>=?`
 	if thread != nil {
 		countQuery += " AND thread=?"
 	}
-	countQuery += " AND (" + strings.Join(placeholders, " OR ") + ") GROUP BY thread,turn"
+	countQuery += " AND (" + strings.Join(placeholders, " OR ") + ") GROUP BY thread,turn,kind"
 	counts, err := s.db.QueryContext(ctx, countQuery, countsArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer counts.Close()
-	type turnCount struct{ requests, failures int64 }
+	type turnCount struct {
+		requests, failures int64
+		kinds              map[string]int64
+	}
 	byTurn := make(map[turnKey]turnCount, len(turns))
 	for counts.Next() {
 		var turn turnKey
+		var kind string
 		var count, failures int64
-		if err := counts.Scan(&turn.thread, &turn.turn, &count, &failures); err != nil {
+		if err := counts.Scan(&turn.thread, &turn.turn, &kind, &count, &failures); err != nil {
 			return nil, err
 		}
-		byTurn[turn] = turnCount{requests: count, failures: failures}
+		v := byTurn[turn]
+		v.requests += count
+		v.failures += failures
+		if v.kinds == nil {
+			v.kinds = make(map[string]int64)
+		}
+		v.kinds[kind] = count
+		byTurn[turn] = v
 	}
 	if err := counts.Err(); err != nil {
 		return nil, err
@@ -234,6 +251,9 @@ func (s *requestLog) timeline(ctx context.Context, uid int64, thread *string, af
 	for i := range items {
 		if count, ok := byTurn[turnKey{thread: items[i].Thread, turn: items[i].Turn}]; ok {
 			items[i].TurnRequests, items[i].TurnFailures = count.requests, count.failures
+			if items[i].TurnKinds == nil {
+				items[i].TurnKinds = count.kinds
+			}
 		}
 	}
 	return items, nil

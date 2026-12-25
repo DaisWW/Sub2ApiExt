@@ -1,7 +1,21 @@
 'use strict';
 
 const recordLabels = { success: '成功', failed: '失败', interrupted: '中断', unknown: '未知' };
-const recordKinds = { continuation: '自动续跑', redacted: '已隐藏敏感输入', skipped: '未提取摘要', unassigned: '用户未确认，已隐藏输入' };
+const recordKinds = {
+  user: '用户文本已识别',
+  continuation: '自动续跑 · 没有新用户输入',
+  redacted: '敏感输入已隐藏',
+  skipped: '摘要未记录 · 旧记录原因不可追溯',
+  unassigned: '旧记录原因不可追溯',
+  skipped_too_large: '请求体超出 2 MiB 限制',
+  skipped_busy: '采集缓冲繁忙',
+  skipped_incomplete: '请求体未完整读取',
+  skipped_encoding: '压缩格式不支持',
+  skipped_decode: '请求体解压失败',
+  skipped_invalid_json: '请求体不是有效 JSON',
+  skipped_unrecognized: '输入格式暂不支持',
+  skipped_no_text: '没有可提取的用户文本',
+};
 const recordDate = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format;
 const recordUser = (user) => user.UID ? (user.Username || '用户') + ' #' + user.UID : '未识别用户';
 const recordThread = (thread) => thread ? '对话 ' + thread.slice(0, 8) : '未归类请求';
@@ -112,6 +126,7 @@ async function selectRecordUser(user, conversation = null) {
 async function loadConversations(page) {
   const version = ++listVersion;
   const uid = selectedRecordUser.UID;
+  const unassigned = uid === 0;
   const target = $('#record-list');
   target.replaceChildren(el('p', { class: 'hint' }, '正在读取对话框…'));
   $('#record-pages').replaceChildren();
@@ -122,7 +137,9 @@ async function loadConversations(page) {
     const button = el('button', { class: 'record-item', 'data-thread': c.Thread, 'aria-pressed': String(c.Thread === selectedConversation?.Thread) });
     button.append(el('strong', {}, c.Preview || recordThread(c.Thread)), el('small', {}, recordThread(c.Thread)),
       el('span', {}, '首次 ' + recordDate(c.First) + ' → 最近 ' + recordDate(c.Latest)),
-      el('small', {}, c.Count + ' 次请求' + (c.Failures ? ' · ' + c.Failures + ' 次异常' : '')));
+      el('small', {}, c.Count + ' 次请求 · 失败/中断 ' + c.Failures),
+      el('small', {}, `可关联费用 $${Number(c.Cost || 0).toFixed(5)} · ${Number(c.Tokens || 0).toLocaleString('zh-CN')} tokens`),
+      el('small', { class: 'record-kind-summary' }, `${unassigned ? '用户未关联 · ' : ''}用户输入 ${c.UserInputs} · 自动续跑 ${c.Continuations} · 敏感隐藏 ${c.Redacted} · 未提取 ${c.Skipped}`));
     button.onclick = guard(() => selectConversation(c));
     target.append(button);
   }
@@ -139,6 +156,7 @@ async function selectConversation(conversation) {
 async function showTimeline(page) {
   const version = ++timelineVersion;
   const user = selectedRecordUser, conversation = selectedConversation;
+  const unassigned = user.UID === 0;
   $('#record-all').setAttribute('aria-pressed', String(!conversation));
   for (const button of $('#record-list').querySelectorAll('[data-thread]')) button.setAttribute('aria-pressed', String(button.dataset.thread === conversation?.Thread));
   $('#record-title').replaceChildren(el('h2', {}, recordUser(user)), el('small', {}, conversation ? recordThread(conversation.Thread) : '全部对话'));
@@ -148,11 +166,23 @@ async function showTimeline(page) {
   if (version !== timelineVersion) return;
   const visible = records.slice(0, 100);
   $('#record-detail').replaceChildren(el('p', { class: 'hint' }, '从早到晚 · 每页最多 100 次请求 · 带轮次 ID 的请求显示本轮总数，不合并无 ID 请求'));
+  const totals = visible.reduce((count, record) => {
+    count.requests++;
+    count[record.Outcome] = (count[record.Outcome] || 0) + 1;
+    return count;
+  }, { requests: 0 });
+  if (totals.requests) $('#record-detail').append(el('div', { class: 'record-summary' }, `本页 ${totals.requests} 次请求 · 成功 ${totals.success || 0} · 失败 ${totals.failed || 0} · 中断 ${totals.interrupted || 0}`));
+  const reasons = new Map();
+  for (const record of visible) {
+    const reason = unassigned ? '用户未关联 · ' + (recordKinds[record.Kind] || '原因未知') : (recordKinds[record.Kind] || '记录类型未识别');
+    reasons.set(reason, (reasons.get(reason) || 0) + 1);
+  }
+  if (reasons.size) $('#record-detail').append(el('p', { class: 'record-reason-summary' }, '本页分类 · ' + Array.from(reasons, ([reason, count]) => reason + ' ' + count).join(' · ')));
   if (!records.length) $('#record-detail').append(el('div', { class: 'empty' }, recordConfig?.enabled === false ? '保留期内没有请求记录。采集已关闭，可在「记录设置」中开启。' : '保留期内没有请求记录。'));
   const summarizedTurns = new Set();
   for (const record of visible) {
     const turnKey = record.Thread + '\u0000' + record.Turn;
-    const summarizeTurn = record.Turn && record.TurnRequests && !summarizedTurns.has(turnKey);
+    const summarizeTurn = record.Turn && record.TurnRequests && record.TurnKinds && !summarizedTurns.has(turnKey);
     if (summarizeTurn) summarizedTurns.add(turnKey);
     $('#record-detail').append(renderRecordEvent(record, summarizeTurn));
   }
@@ -172,9 +202,11 @@ function renderRecordEvent(record, summarizeTurn) {
     button.onclick = guard(() => selectConversation({ Thread: record.Thread }));
     header.append(button);
   } else header.append(el('small', {}, '未归类请求'));
-  if (summarizeTurn) header.append(el('small', { class: 'record-turn-summary' }, '本轮共 ' + record.TurnRequests + ' 次请求 · ' + record.TurnFailures + ' 次失败/中断'));
+  if (summarizeTurn) header.append(el('small', { class: 'record-turn-summary' }, recordTurnSummary(record)));
   header.append(el('span', { class: 'record-' + record.Outcome }, recordLabels[record.Outcome] || '未知'));
-  row.append(header, el('p', { class: 'record-prompt' }, record.Preview || recordKinds[record.Kind] || '无输入摘要'));
+  let kind = recordKinds[record.Kind] || '记录类型未识别';
+  if (selectedRecordUser?.UID === 0) kind = '用户未关联 · ' + (recordKinds[record.Kind] || '原因未知') + ' · 输入及会话标识已隐藏';
+  row.append(header, el('p', { class: 'record-prompt' }, record.Preview || kind));
   const meta = [record.Status ? 'HTTP ' + record.Status : '无状态码', record.Duration + ' ms', record.Model, record.Account,
     record.KeyID ? (record.KeyName || 'Key') + ' #' + record.KeyID : '', record.Tokens ? record.Tokens + ' tokens' : '',
     record.Cost ? '$' + record.Cost.toFixed(5) : ''];
@@ -182,6 +214,14 @@ function renderRecordEvent(record, summarizeTurn) {
   detail.append(el('summary', {}, '请求详情'), el('p', { class: 'hint' }, meta.filter(Boolean).join(' · ')));
   row.append(detail);
   return row;
+}
+
+function recordTurnSummary(record) {
+  const labels = { user: '用户输入', continuation: '自动续跑', redacted: '敏感隐藏', unassigned: '未关联用户' };
+  const skipped = Object.entries(record.TurnKinds).filter(([kind]) => kind.startsWith('skipped'));
+  const parts = Object.entries(record.TurnKinds).filter(([kind]) => !kind.startsWith('skipped')).map(([kind, count]) => (labels[kind] || '其他') + ' ' + count);
+  if (skipped.length) parts.push('未提取 ' + skipped.reduce((sum, [, count]) => sum + count, 0) + '（' + skipped.map(([kind, count]) => (recordKinds[kind] || '原因未知') + ' ' + count).join('、') + '）');
+  return '本轮 ' + record.TurnRequests + ' 次请求 · ' + parts.join(' · ') + ' · 失败/中断 ' + record.TurnFailures;
 }
 
 function recordUserQuery() {

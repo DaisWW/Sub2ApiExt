@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ func seedConversations(t *testing.T, s *requestLog) {
 		{1, "林一", "a", "continuation", "", "success", 200},
 		{1, "林一", "a", "user", "先只改缓存，别动数据库", "failed", 429},
 		{1, "林一", "a", "user", "再测一下冷启动", "success", 200},
+		{1, "林一", "a", "skipped", "", "success", 200},
 	} {
 		_, err := s.db.ExecContext(context.Background(), `INSERT INTO requests VALUES(NULL,?,NULL,?,?,2,'工作',?,'',?,?,'gpt-6.3','通用渠道',1250,0.023,?,?,1204)`, time.Now().Add(time.Duration(i-7)*time.Minute).UnixMilli(), row.id, row.name, strings.Repeat(row.thread, 32), row.kind, row.prompt, row.outcome, row.status)
 		if err != nil {
@@ -51,17 +53,19 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	}
 	seedConversations(t, s)
 	items, err := s.timeline(ctx, 1, nil, nil)
-	if err != nil || len(items) != 5 || items[0].Preview != "帮我看一下登录为什么慢" || items[1].Thread != strings.Repeat("b", 32) || items[4].Preview != "再测一下冷启动" {
+	if err != nil || len(items) != 6 || items[0].Preview != "帮我看一下登录为什么慢" || items[1].Thread != strings.Repeat("b", 32) || items[4].Preview != "再测一下冷启动" {
 		t.Fatalf("user chronology: %+v %v", items, err)
 	}
 	thread := strings.Repeat("a", 32)
 	filtered, err := s.timeline(ctx, 1, &thread, nil)
-	if err != nil || len(filtered) != 4 || filtered[1].Kind != "continuation" {
+	if err != nil || len(filtered) != 5 || filtered[1].Kind != "continuation" {
 		t.Fatalf("thread isolation: %+v %v", filtered, err)
 	}
 	conversations, err := s.conversations(ctx, 1, 0)
-	if err != nil || len(conversations) != 2 || conversations[0].Thread != thread || conversations[0].Count != 4 ||
-		conversations[0].First != items[0].Started || conversations[0].Latest != items[4].Started || conversations[0].Failures != 1 {
+	if err != nil || len(conversations) != 2 || conversations[0].Thread != thread || conversations[0].Count != 5 ||
+		conversations[0].First != items[0].Started || conversations[0].Latest != items[5].Started || conversations[0].Failures != 1 ||
+		conversations[0].Tokens != 6250 || math.Abs(conversations[0].Cost-0.115) > 1e-9 || conversations[0].UserInputs != 3 ||
+		conversations[0].Continuations != 1 || conversations[0].Skipped != 1 {
 		t.Fatalf("conversation summary: %+v %v", conversations, err)
 	}
 	if err = s.configure(ctx, true, 0); err == nil {
@@ -95,7 +99,7 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	var n int
-	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&n); err != nil || n != 5 {
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&n); err != nil || n != 6 {
 		t.Fatalf("purge: %d %v", n, err)
 	}
 	if err = s.configure(ctx, true, 7); err != nil {
@@ -105,7 +109,7 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	if _, err = s.save(ctx, []incomingRecord{old}); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&n); err != nil || n != 5 {
+	if err = s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM requests").Scan(&n); err != nil || n != 6 {
 		t.Fatalf("queued input survived toggle: %d %v", n, err)
 	}
 }
@@ -183,20 +187,20 @@ func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
 
 	now := time.Now().UnixMilli()
 	const insert = `INSERT INTO requests(started,uid,username,key_id,key_name,thread,turn,kind,preview,model,account,tokens,cost,outcome,status,duration)
- VALUES(?,7,'用户',2,'工作',?,?,'user',?,'gpt','渠道',2,0,?,200,1)`
+	 VALUES(?,7,'用户',2,'工作',?,?,?,?,'gpt','渠道',2,0,?,200,1)`
 	entries := []struct {
-		thread, turn, preview, outcome string
+		thread, turn, kind, preview, outcome string
 	}{
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a1", "success"},
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a2", "failed"},
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "a3", "interrupted"},
-		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "b1", "success"},
-		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "b2", "success"},
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "other-turn", "a4", "success"},
-		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "a5", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "user", "a1", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "skipped_too_large", "a2", "failed"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "same-turn", "continuation", "a3", "interrupted"},
+		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "user", "b1", "success"},
+		{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "same-turn", "redacted", "b2", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "other-turn", "user", "a4", "success"},
+		{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", "user", "a5", "success"},
 	}
 	for _, entry := range entries {
-		if _, err := s.db.ExecContext(ctx, insert, now, entry.thread, entry.turn, entry.preview, entry.outcome); err != nil {
+		if _, err := s.db.ExecContext(ctx, insert, now, entry.thread, entry.turn, entry.kind, entry.preview, entry.outcome); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -222,6 +226,10 @@ func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
 		if got := [2]int64{item.TurnRequests, item.TurnFailures}; got != want[key] {
 			t.Errorf("%s counts = %v, want %v", key, got, want[key])
 		}
+		if item.TurnKinds != nil && key == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/same-turn" &&
+			(item.TurnKinds["user"] != 1 || item.TurnKinds["continuation"] != 1 || item.TurnKinds["skipped_too_large"] != 1) {
+			t.Errorf("turn categories were not summarized: %+v", item.TurnKinds)
+		}
 		seen[key] = true
 	}
 	for key := range want {
@@ -237,7 +245,7 @@ func TestRecordTimelineCountsRequestsByThreadAndTurn(t *testing.T) {
 	}
 
 	for i := 0; i < 105; i++ {
-		if _, err := s.db.ExecContext(ctx, insert, now+1000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "many-turn", fmt.Sprint(i), "success"); err != nil {
+		if _, err := s.db.ExecContext(ctx, insert, now+1000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "many-turn", "user", fmt.Sprint(i), "success"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -479,7 +487,7 @@ func TestRequestOwnerJoin(t *testing.T) {
 		if err != nil || len(items) != want || uid == 1 && (items[0].Tokens != 23 || items[0].Model != "gpt") || uid == 2 && items[0].KeyName != "two" {
 			t.Fatalf("lookup: %+v %v", items, err)
 		}
-		if uid == 0 && (items[0].Preview != "" || items[0].Thread != "" || items[0].Kind != "unassigned") {
+		if uid == 0 && (items[0].Preview != "" || items[0].Thread != "" || items[0].Kind != "user") {
 			t.Fatalf("unidentified user leaked input: %+v", items)
 		}
 	}

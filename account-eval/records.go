@@ -348,7 +348,7 @@ func (s *requestLog) save(ctx context.Context, batch []incomingRecord) ([]incomi
 				retry = append(retry, r)
 				continue
 			}
-			r.Preview, r.Thread, r.Turn, r.Kind = "", "", "", "unassigned"
+			r.Preview, r.Thread, r.Turn = "", "", ""
 		}
 		if _, err := stmt.ExecContext(ctx, r.Started, r.ID, u.user, u.name, u.key, u.keyName, r.Thread, r.Turn, r.Kind, r.Preview, u.model, u.account, u.tokens, u.cost, r.Outcome, r.Status, r.Duration); err != nil {
 			return nil, err

@@ -71,9 +71,9 @@ test('the default user timeline keeps interleaved conversations in chronological
     if (query.View === 'users') return [user(1)];
     if (query.View === 'conversations') return [];
     return [
-      { ...record(1, 'a'), Turn: 'same', TurnRequests: 2, TurnFailures: 1 },
-      { ...record(2, 'b'), Turn: 'same', TurnRequests: 3, TurnFailures: 0 },
-      { ...record(3, 'a'), Turn: 'same', TurnRequests: 2, TurnFailures: 1 },
+      { ...record(1, 'a', ''), Turn: 'same', TurnRequests: 2, TurnFailures: 1, TurnKinds: { user: 1, skipped_unrecognized: 1 } },
+      { ...record(2, 'b', ''), Turn: 'same', TurnRequests: 3, TurnFailures: 0, TurnKinds: { user: 2, continuation: 1 } },
+      { ...record(3, 'a', ''), Turn: 'same', TurnRequests: 2, TurnFailures: 1 },
       record(4, 'a'),
     ];
   });
@@ -82,10 +82,49 @@ test('the default user timeline keeps interleaved conversations in chronological
   assert.deepEqual(events.map((node) => node.attributes['data-id']), [1, 2, 3, 4]);
   assert.match(text(page.$('#record-title')), /用户1 #1.*全部对话/);
   assert.equal(calls.at(-1).Thread, undefined);
-  assert.match(text(events[0]), /本轮共 2 次请求 · 1 次失败\/中断/);
-  assert.match(text(events[1]), /本轮共 3 次请求 · 0 次失败\/中断/);
+  assert.match(text(events[0]), /本轮 2 次请求/);
+  assert.match(text(events[0]), /未提取 1（输入格式暂不支持 1）/);
+  assert.match(text(events[1]), /本轮 3 次请求/);
   assert.doesNotMatch(text(events[2]), /本轮共/);
   assert.doesNotMatch(text(events[3]), /本轮共/);
+});
+
+test('unknown summary reasons are visible and user errors summarize above the timeline', async () => {
+  const page = recordPage((path, query) => {
+    if (path === 'records') return { days: 7, enabled: true };
+    if (query.View === 'users') return [user(1)];
+    if (query.View === 'conversations') return [];
+    return [
+      { ...record(1, 'a', ''), Kind: 'skipped_unrecognized', Outcome: 'failed', Status: 413 },
+      { ...record(2, 'a', ''), Kind: 'skipped_too_large', Outcome: 'interrupted', Status: 200 },
+      { ...record(3, 'a', ''), Kind: 'continuation', Outcome: 'success', Status: 200 },
+    ];
+  });
+  await page.start();
+  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  assert.match(text(page.$('#record-detail')), /3 次请求 · 成功 1 · 失败 1 · 中断 1/);
+  assert.match(text(events[0]), /输入格式暂不支持/);
+  assert.match(text(events[1]), /请求体超出 2 MiB 限制/);
+  assert.match(text(events[2]), /自动续跑 · 没有新用户输入/);
+});
+
+test('unassigned requests keep only the safe classification reason visible', async () => {
+  const page = recordPage((path, query) => {
+    if (path === 'records') return { days: 7, enabled: true };
+    if (query.View === 'users') return [{ UID: 0 }];
+    if (query.View === 'conversations') return [{ Thread: '', Count: 2, Failures: 1, Tokens: 1234, Cost: 0.05678, UserInputs: 1, Continuations: 0, Redacted: 0, Skipped: 1 }];
+    return [
+      { ...record(1, '', ''), Kind: 'skipped_unrecognized', Preview: '', Thread: '', Outcome: 'failed' },
+      { ...record(2, '', ''), Kind: 'user', Preview: '', Thread: '', Outcome: 'success' },
+    ];
+  });
+  await page.start();
+  assert.match(text(page.$('#record-list')), /可关联费用 \$0\.05678 · 1,234 tokens/);
+  assert.match(text(page.$('#record-list')), /用户未关联 · 用户输入 1 · 自动续跑 0 · 敏感隐藏 0 · 未提取 1/);
+  const events = page.$('#record-detail').children.filter((node) => node.tag === 'article');
+  assert.match(text(events[0]), /用户未关联 · 输入格式暂不支持/);
+  assert.match(text(events[1]), /用户未关联 · 用户文本已识别/);
+  assert.doesNotMatch(text(page.$('#record-detail')), /提问1|对话 a/);
 });
 
 test('a delayed settings refresh cannot restore access after it is revoked', async () => {
