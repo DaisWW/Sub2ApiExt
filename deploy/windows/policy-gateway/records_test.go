@@ -31,16 +31,17 @@ func TestLatestInput(t *testing.T) {
 		{`{"input":[{"role":"user","content":"旧问题"},{"type":"function_call_output","output":"tool"}]}`, "", "continuation"},
 		{`{"messages":[{"role":"user","content":[{"type":"tool_result","content":"result"}]}]}`, "", "continuation"},
 		{`{"input":"# AGENTS.md instructions for project"}`, "", previewNoText},
-		{`{"input":"Bearer synthetic"}`, "", previewRedacted},
-		{`{"input":"password example"}`, "", previewRedacted},
-		{`{"input":"https://name:pass@example.org"}`, "", previewRedacted},
-		{`{"input":"sk-synthetic-value"}`, "", previewRedacted},
+		{`{"input":"这次用了多少 token？怎么修改密码？API Key 在哪设置？"}`, "这次用了多少 token？怎么修改密码？API Key 在哪设置？", previewUser},
+		{`{"input":"Bearer synthetic"}`, "Bearer ***", previewUser},
+		{`{"input":"password example"}`, "password ***", previewUser},
+		{`{"input":"打开 https://name:pass@example.org 测试"}`, "打开 https://***@example.org 测试", previewUser},
+		{`{"input":"sk-synthetic-value"}`, "***", previewUser},
 		{`{"input":[]}`, "", previewNoText},
 		{`{"input":[{"role":"user","content":[] }]}`, "", previewNoText},
 		{`{"input":[{"role":"user","content":[{"type":"text","text":"本轮输入"},{"type":"input_text","text":"<environment_context>忽略"}]}]}`, "本轮输入", "user"},
 		{`{"input":"<system-reminder>## My request: 不应记录"}`, "", previewNoText},
 		{`{"input":"## My request: <system-reminder>忽略"}`, "", previewNoText},
-		{`{"input":"` + strings.Repeat("测", 200) + ` password=example"}`, "", previewRedacted},
+		{`{"input":"` + strings.Repeat("测", 200) + ` password=example"}`, strings.Repeat("测", 200), previewUser},
 		{`{"input":"简单测试"}`, "简单测试", "user"},
 		{`{"input":{"unexpected":"shape"}}`, "", previewUnrecognized},
 		{`{"INPUT":"大小写兼容"}`, "大小写兼容", "user"},
@@ -66,6 +67,39 @@ func TestLatestInput(t *testing.T) {
 			if got.kind != tc.kind || got.text != tc.text {
 				t.Errorf("%s: %.80s %+v", encoding, tc.input, got)
 			}
+		}
+	}
+}
+
+func TestPreviewMasksValues(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"请检查 token 用量和 API Key 配置", "请检查 token 用量和 API Key 配置"},
+		{"查询 token 费用，检查 password=reset", "查询 token 费用，检查 password=***"},
+		{"Authorization: Token demo123", "Authorization: Token ***"},
+		{"请检查 task-preview 代码", "请检查 task-preview 代码"},
+		{"密码是什么？token 是怎么计算的？", "密码是什么？token 是怎么计算的？"},
+		{"How do I change my password in Windows?", "How do I change my password in Windows?"},
+		{"API Key 是多少？token 用了多少？", "API Key 是多少？token 用了多少？"},
+		{"API Key example123，token demo456 请测试", "API Key ***，token *** 请测试"},
+		{"导出\nDB_PASSWORD='two words'\nACCESS_TOKEN=demo\n结束", "导出\nDB_PASSWORD=***\nACCESS_TOKEN=***\n结束"},
+		{"密码 is quoted123. 请重试", "密码 is ***. 请重试"},
+		{"请检查 `token=demo` 可否使用", "请检查 `token=***` 可否使用"},
+		{"发送 password=\"demo with spaces\"，请核对", "发送 password=***，请核对"},
+		{"检查 Authorization: Basic ZGVtbw== 和 Cookie 设置", "检查 Authorization: Basic *** 和 Cookie 设置"},
+		{"测试连接 https://example.test/?api_key=demo&n=2 保留", "测试连接 https://example.test/?api_key=***&n=2 保留"},
+		{"记录\napi_key=-----BEGIN PRIVATE KEY-----\npartial contents", "记录\napi_key=***"},
+		{"密码是示例123，请检查。令牌：demo456。", "密码是***，请检查。令牌：***。"},
+		{"检查 api_key=demo&token=other 再试", "检查 api_key=***&token=*** 再试"},
+		{`配置 {"password":"two words","name":"test"}`, `配置 {"password":***,"name":"test"}`},
+		{"Authorization: Bearer demo\nCookie: id=one; sid=two\n重试", "Authorization: Bearer ***\nCookie: ***\n重试"},
+		{"看下 sk-synthetic-value 是否过期", "看下 *** 是否过期"},
+		{"配置\n-----BEGIN PRIVATE KEY-----\ndemo\n-----END PRIVATE KEY-----\n完成", "配置\n***\n完成"},
+		{"图片 data:image/png;base64,ZXhhbXBsZQ== 说明", "图片 *** 说明"},
+		{strings.Repeat("测", 196) + "sk-synthetic-value", strings.Repeat("测", 196) + "***"},
+		{strings.Repeat("测", 198) + strings.Repeat("a", 40), strings.Repeat("测", 198) + "**"},
+	} {
+		if got := previewText(tc.input); got.kind != previewUser || got.text != tc.want {
+			t.Errorf("got %q (%s), want %q", got.text, got.kind, tc.want)
 		}
 	}
 }
@@ -168,8 +202,11 @@ func TestAbortedResponse(t *testing.T) {
 }
 
 func TestRecordStream(t *testing.T) {
+	const body = `{"input":"检查 token=synthetic-value 再试"}`
 	h, conn := recordingProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
+		if got, err := io.ReadAll(r.Body); err != nil || string(got) != body {
+			t.Error("forwarded input changed")
+		}
 		w.Header().Set("X-Client-Request-ID", "00000000-0000-0000-0000-000000000001")
 		w.Header().Set("Content-Type", "text/event-stream")
 		if r.URL.Query().Get("case") == "reject" {
@@ -192,7 +229,7 @@ func TestRecordStream(t *testing.T) {
 		}
 	}))
 	for name, want := range map[string]string{"good": "success", "long": "success", "bad": "failed", "cut": "interrupted", "partial": "interrupted", "reject": "failed"} {
-		r := httptest.NewRequest("POST", "/v1/responses?case="+name, strings.NewReader(`{"input":"hello"}`))
+		r := httptest.NewRequest("POST", "/v1/responses?case="+name, strings.NewReader(body))
 		r.Header.Set("Session_Id", "test-session")
 		r.Header.Set("Authorization", "Bearer synthetic-secret")
 		w := httptest.NewRecorder()
@@ -209,7 +246,7 @@ func TestRecordStream(t *testing.T) {
 				t.Fatal("invalid wire record")
 			}
 		}
-		if v.Outcome != want || v.Preview != "hello" || v.Thread != correlation("test-session") || v.ID == "" {
+		if v.Outcome != want || v.Kind != previewUser || v.Preview != "检查 token=*** 再试" || v.Thread != correlation("test-session") || v.ID == "" {
 			t.Errorf("%s %+v", name, v)
 		}
 	}

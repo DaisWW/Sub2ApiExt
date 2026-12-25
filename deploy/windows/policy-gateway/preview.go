@@ -17,7 +17,6 @@ type snippet struct{ text, kind string }
 const (
 	previewUser         = "user"
 	previewContinuation = "continuation"
-	previewRedacted     = "redacted"
 	previewTooLarge     = "skipped_too_large"
 	previewCaptureBusy  = "skipped_busy"
 	previewIncomplete   = "skipped_incomplete"
@@ -98,7 +97,7 @@ func (p *previewParser) parse(data []byte, encoding string) snippet {
 		if json.Unmarshal(raw, &input) != nil {
 			return snippet{kind: previewUnrecognized}
 		}
-		if input.kind == previewUser || input.kind == previewContinuation || input.kind == previewRedacted {
+		if input.kind == previewUser || input.kind == previewContinuation {
 			return input
 		}
 		if input.kind == previewUnrecognized {
@@ -250,18 +249,69 @@ func previewText(text string) snippet {
 	if text == "" {
 		return snippet{kind: previewNoText}
 	}
-	if sensitive.MatchString(text) || credentialHint.MatchString(text) {
-		return snippet{kind: previewRedacted}
-	}
+	return snippet{kind: previewUser, text: maskPreview(text)}
+}
+
+const (
+	credentialName  = `(?:\b(?:[\w-]*(?:password(?:_hash)?|passwd|pwd|token|secret|private[_-]?key|api[ \t_-]*key|cookie|session[_-]?id)|(?:proxy-)?authorization|dsn|cred(?:ential)?s?)\b|密码|口令|密钥|令牌)`
+	privateKeyBlock = `-+BEGIN [a-z0-9 ]*PRIVATE KEY-+(?s:.*?)(?:-+END [a-z0-9 ]*PRIVATE KEY-+|\z)`
+	credentialValue = `(?:` + privateKeyBlock + `|"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;&\x60，。；、！？]+)`
+)
+
+// Capture only the value to replace. Standalone keys have no label, so mask the whole match.
+var previewCredential = regexp.MustCompile(`(?i)` +
+	privateKeyBlock + `|data:[^\s,]*;base64,[a-z0-9+/=_-]+|` +
+	`\b(?:set-)?cookie[ \t]*:[ \t]*([^\r\n]+)|` +
+	`[a-z][a-z0-9+.-]*://([^\s/?#]+)@|([^\s/:@]+:[^\s/@]+)@|` +
+	`(?:\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token)\s+|\bbearer\s+|` + credentialName + `["']?\s*[:=：]\s*)(` + credentialValue + `)|` +
+	`\bsk-[a-z0-9_-]{5,}|(?:gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-|eyJ)[a-z0-9_.-]{6,}|[a-z0-9_+/=-]{32,}|` +
+	credentialName + `(?:\s*[是为]\s*|[ \t]+(?:is[ \t]+)?)(?P<spoken>` + credentialValue + `)`)
+
+// Allow common questions and usage terms in prose, never in explicit assignments.
+var spokenValue = previewCredential.SubexpIndex("spoken")
+var ordinaryWord = regexp.MustCompile(`(?i)^(?:(?:什么|多少|如何|怎么|在哪|哪|否|用量|消耗|配置|设置|用了|统计|数量|费用|计费|过期|限制)\p{Han}*|in|on|for|of|is|and|or|with|count|usage|limit|cost|settings?|reset)$`)
+
+func previewPrefix(text string) string {
 	end := 0
 	for i := 0; i < 200 && end < len(text); i++ {
 		_, n := utf8.DecodeRuneInString(text[end:])
 		end += n
 	}
-	return snippet{kind: previewUser, text: strings.Clone(text[:end])}
+	return text[:end]
 }
 
-var credentialHint = regexp.MustCompile(`(?i)\b(?:password|passwd|password_hash|authorization|proxy-authorization|dsn|cred(?:ential)?s?|secret|token|cookie|sessionid|access[_-]?token|refresh[_-]?token)\b|(?:^|[\s"'])\w*(?:secret|private[_-]?key|password|passwd|token|cookie|pwd)\s*(?:["']?\s*[:=]|为|是|：|\s+)\s*\S+`)
-
-// Discard the entire snippet, including partial credentials at the cutoff.
-var sensitive = regexp.MustCompile(`(?i)(authorization|bearer\s+|api[\s_-]*key|[a-z_]*(token|password|passwd|secret|cookie|pwd)\s*["']?\s*[:=]|密码|口令|密钥|令牌|sk-[a-z0-9_-]{5,}|(gh[pousr]_|github_pat_|AKIA|AIza|xox[baprs]-|eyJ)[a-z0-9_.-]{6,}|[a-z0-9_+/=-]{32,}|[a-z0-9+.-]+://\S+@|[^\s/:@]+:[^\s/@]+@|BEGIN .*PRIVATE KEY|data:[^\s,]+;base64)`)
+func maskPreview(text string) string {
+	visible := previewPrefix(text)
+	// Inspect enough beyond the cutoff to recognize keys that begin near the last visible rune.
+	window := text[:min(len(text), len(visible)+128)]
+	var out strings.Builder
+	last := 0
+	for _, match := range previewCredential.FindAllStringSubmatchIndex(window, -1) {
+		start, end := match[0], match[1]
+		for i := 2; i < len(match); i += 2 {
+			if match[i] >= 0 {
+				start, end = match[i], match[i+1]
+				break
+			}
+		}
+		if start >= len(visible) {
+			break
+		}
+		if match[2*spokenValue] >= 0 && ordinaryWord.MatchString(text[start:end]) {
+			continue
+		}
+		if end-start > 1 && text[end-1] == '.' {
+			end--
+		}
+		out.WriteString(text[last:start])
+		out.WriteString("***")
+		last = end
+	}
+	if last == 0 {
+		return strings.Clone(visible)
+	}
+	if last < len(visible) {
+		out.WriteString(visible[last:])
+	}
+	return previewPrefix(out.String())
+}
