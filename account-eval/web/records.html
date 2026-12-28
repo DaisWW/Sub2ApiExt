@@ -3,11 +3,11 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0c131e"><title>请求记录</title><link rel="stylesheet" href="styles.css"><script src="shared.js" defer></script><script src="records.js" defer></script></head>
 <body>
 <header class="topbar"><div class="brand"><span class="brand-mark"><img src="records.svg" alt="" width="24" height="24"></span><div><h1>请求记录</h1><small class="brand-subtitle">Sub2API</small></div></div><span class="admin-pill">管理员</span></header>
-<main>
+<main class="record-page">
 <div id="notice" role="status" hidden></div>
 <section id="login" class="panel" hidden><h2>暂时无法查看请求记录</h2><p>请使用主站管理员账户登录后重试。</p><a href="/login" target="_top">前往主站登录</a><button id="reconnect">重新连接</button></section>
 <div id="workbench" hidden>
-  <div class="workspace-intro"><div><h2>用户请求</h2><p id="record-status" role="status">正在读取记录设置…</p></div>
+  <div class="workspace-intro record-intro"><div><h2>对话动态</h2><p id="record-status" role="status">正在读取记录设置…</p></div>
     <div class="row"><button id="record-refresh">刷新</button><button id="record-config" aria-expanded="false" aria-controls="record-settings">记录设置</button></div>
   </div>
   <form id="record-settings" class="panel" hidden>
@@ -23,11 +23,11 @@
         <div class="record-user-input"><input id="record-user-search" type="search" role="combobox" autocomplete="off" aria-autocomplete="list" aria-expanded="false" aria-controls="record-user-options" placeholder="搜索用户名或用户 ID" maxlength="80"><button id="record-user-toggle" aria-label="展开用户列表">⌄</button></div>
         <div id="record-user-options" role="listbox" aria-label="选择用户" hidden></div>
       </div>
-      <div class="heading"><h2>对话框</h2><small>最近活跃优先</small></div>
-      <button id="record-all" class="record-item" aria-pressed="true">全部对话 · 用户时间线</button>
+      <div class="heading"><h2 id="record-list-title">最近对话</h2><button id="record-home" hidden>返回全部用户</button></div>
+      <button id="record-all" class="record-item" aria-pressed="true" hidden>全部对话</button>
       <div id="record-list"></div><div id="record-pages" class="row"></div>
     </aside>
-    <section class="panel"><div id="record-title" class="heading"><h2>请选择用户</h2></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></section>
+    <section class="panel"><div id="record-title" class="heading"></div><div id="record-context"></div><div id="record-detail"></div><div id="detail-pages" class="row"></div></section>
   </div>
 </div>
 </main>

@@ -63,7 +63,8 @@ func TestConversationRetentionAndSearch(t *testing.T) {
 	}
 	conversations, err := s.conversations(ctx, 1, 0)
 	if err != nil || len(conversations) != 2 || conversations[0].Thread != thread || conversations[0].Count != 5 ||
-		conversations[0].First != items[0].Started || conversations[0].Latest != items[5].Started || conversations[0].Failures != 1 ||
+		conversations[0].Preview != items[0].Preview || strings.Join(conversations[0].Recent, "|") != "再测一下冷启动|先只改缓存，别动数据库|帮我看一下登录为什么慢" ||
+		conversations[0].First != items[0].Started || conversations[0].LastInput != items[4].Started || conversations[0].Latest != items[5].Started || conversations[0].Failures != 1 ||
 		conversations[0].Tokens != 6250 || math.Abs(conversations[0].Cost-0.115) > 1e-9 || conversations[0].UserInputs != 3 ||
 		conversations[0].Continuations != 1 || conversations[0].Skipped != 1 {
 		t.Fatalf("conversation summary: %+v %v", conversations, err)
@@ -439,6 +440,7 @@ func TestRecordAdmin(t *testing.T) {
 		{"GET", "", "user-test", "", 403},
 		{"PUT", "", "user-test", `{"enabled":true,"days":5}`, 403},
 		{"POST", "/search", "user-test", `{"View":"users"}`, 403},
+		{"POST", "/search", "user-test", `{"View":"activity"}`, 403},
 		{"PUT", "", "admin-test", `{"days":5}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":true,"days":0}`, 400},
 		{"PUT", "", "admin-test", `{"enabled":true,"days":91}`, 400},
@@ -554,6 +556,45 @@ func TestRecordUserDirectory(t *testing.T) {
 	search("", 0, 1, 2, 3)
 	search("未识别", 0)
 	search("#0", 0)
+	r := httptest.NewRequest("POST", "/account-eval/api/records/search", strings.NewReader(`{"View":"activity"}`))
+	r.Header.Set("Authorization", "Bearer admin-test")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var recent []struct {
+		UID, Threads, UserInputs     int64
+		First, Latest, Count, Tokens int64
+		Cost                         float64
+		Username, Preview            string
+		Recent                       []string
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &recent) != nil || len(recent) != 3 ||
+		recent[0].Username != "林一" || recent[0].Threads != 2 || recent[0].UserInputs != 3 ||
+		recent[0].Preview != "帮我看一下登录为什么慢" || len(recent[0].Recent) != 3 || recent[0].Recent[0] != "再测一下冷启动" ||
+		recent[1].UID != 1 || recent[2].UID != 2 || recent[2].Preview != "整理今天的测试报告" {
+		t.Fatalf("recent conversations: %d %s", w.Code, w.Body)
+	}
+	// Activity is ranked by visible inputs, but billing includes every request.
+	groups, err := s.conversations(ctx, 1, 0)
+	if err != nil || len(groups) != 2 || recent[0].First != groups[0].First || recent[0].Latest != groups[0].LastInput ||
+		recent[0].Count != 5 || recent[0].Tokens != 6250 || math.Abs(recent[0].Cost-0.115) > 1e-9 || recent[2].Count != 1 {
+		t.Fatalf("activity mixed request totals or dates: %+v %v", recent, err)
+	}
+	now := time.Now().UnixMilli()
+	for i, uid := range []int{1, 1, 1, 1, 4, 0, 3} {
+		started := now
+		if uid == 3 {
+			started -= 8 * 24 * 3600000
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO requests VALUES(NULL,?,NULL,?,'旧名',1,'',?,'','user',?,'','',0,0,'success',200,1,NULL)`,
+			started, uid, fmt.Sprintf("%032x", i), fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := s.activity(ctx)
+	if err != nil || len(items) != 4 || items[0].Threads != 6 || items[2].UID != 1 || items[3].UID != 2 {
+		t.Fatalf("activity limits or directory isolation: %+v %v", items, err)
+	}
 	if _, err := s.db.ExecContext(ctx, "UPDATE requests SET started=? WHERE uid=0", time.Now().Add(-8*24*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}

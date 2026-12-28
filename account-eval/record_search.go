@@ -3,15 +3,20 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 type conversation struct {
 	Thread, Preview                              string
+	Recent                                       []string
 	First, Latest, Count, Failures, Tokens       int64
+	LastInput                                    int64
 	Cost                                         float64
 	UserInputs, Continuations, Redacted, Skipped int64
 }
@@ -19,6 +24,15 @@ type conversation struct {
 type recordUser struct {
 	UID      int64
 	Username string
+}
+
+type recentConversation struct {
+	recordUser
+	Thread, Preview             string
+	Recent                      []string
+	Latest, UserInputs, Threads int64
+	First, Count, Tokens        int64
+	Cost                        float64
 }
 
 type recordCursor struct {
@@ -104,6 +118,8 @@ func (s *Server) recordSearch(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case q.View == "users":
 		data, err = s.records.users(ctx, q.User)
+	case q.View == "activity" && q.UID == nil:
+		data, err = s.records.activity(ctx)
 	case q.View == "conversations" && q.UID != nil:
 		data, err = s.records.conversations(ctx, *q.UID, q.Page)
 	case q.View == "messages" && q.UID != nil && *q.UID > 0:
@@ -165,23 +181,90 @@ func (s *requestLog) users(ctx context.Context, query string) ([]recordUser, err
 	return items, nil
 }
 
+// Sample only stored user text, after limiting the number of conversations.
+// The first input gives context even when the last messages are short replies.
+const conversationExcerpts = `
+ coalesce((SELECT substr(r.preview,1,64) FROM requests r WHERE r.uid=g.uid AND r.thread=g.thread
+ AND r.started>=?1 AND r.uid>0 AND r.kind='user' AND r.preview<>'' ORDER BY r.started,r.id LIMIT 1),''),
+ (SELECT json_group_array(sample) FROM (
+ SELECT substr(r.preview,1,100) sample FROM requests r WHERE r.uid=g.uid AND r.thread=g.thread
+ AND r.started>=?1 AND r.uid>0 AND r.kind='user' AND r.preview<>'' ORDER BY r.started DESC,r.id DESC LIMIT 3))`
+
+func (s *requestLog) activity(ctx context.Context) ([]recentConversation, error) {
+	rows, err := s.db.QueryContext(ctx, `WITH threads AS (
+ SELECT uid,thread,max(started) latest,count(*) inputs FROM requests
+ WHERE started>=?1 AND uid>0 AND kind='user' AND preview<>'' GROUP BY uid,thread
+ ), people AS (
+ SELECT uid,max(latest) active,count(*) total FROM threads GROUP BY uid ORDER BY active DESC,uid LIMIT 20
+ ), ranked AS (
+ SELECT t.*,p.active,p.total,row_number() OVER (PARTITION BY t.uid ORDER BY t.latest DESC,t.thread) pos
+ FROM threads t JOIN people p USING(uid))
+ SELECT g.uid,g.thread,g.latest,g.inputs,g.total,min(r.started),count(*),sum(r.tokens),sum(r.cost),`+conversationExcerpts+`
+ FROM ranked g JOIN requests r ON r.uid=g.uid AND r.thread=g.thread AND r.started>=?1
+ WHERE g.pos<=3 GROUP BY g.uid,g.thread ORDER BY g.active DESC,g.uid,g.pos`, s.settings.Load().cutoff())
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	items, err := readRecords(rows, func(v *recentConversation) error {
+		var samples string
+		if err := rows.Scan(&v.UID, &v.Thread, &v.Latest, &v.UserInputs, &v.Threads, &v.First, &v.Count, &v.Tokens, &v.Cost, &v.Preview, &samples); err != nil {
+			return err
+		}
+		if len(ids) == 0 || ids[len(ids)-1] != v.UID {
+			ids = append(ids, v.UID)
+		}
+		return json.Unmarshal([]byte(samples), &v.Recent)
+	})
+	if err != nil || len(items) == 0 {
+		return items, err
+	}
+	// Resolve all names in one read. Do not surface deleted users or stale names.
+	rows, err = s.pg.QueryContext(ctx, `SELECT id,COALESCE(NULLIF(username,''),email)
+ FROM users WHERE deleted_at IS NULL AND id=ANY($1)`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := make(map[int64]string)
+	for rows.Next() {
+		var u recordUser
+		if err := rows.Scan(&u.UID, &u.Username); err != nil {
+			return nil, err
+		}
+		names[u.UID] = u.Username
+	}
+	visible := items[:0]
+	for _, item := range items {
+		if name, ok := names[item.UID]; ok {
+			item.Username = name
+			visible = append(visible, item)
+		}
+	}
+	return visible, rows.Err()
+}
+
 func (s *requestLog) conversations(ctx context.Context, uid int64, page int) ([]conversation, error) {
 	rows, err := s.db.QueryContext(ctx, `WITH matched AS NOT MATERIALIZED (
- SELECT * FROM requests WHERE uid=? AND started>=?
+ SELECT * FROM requests WHERE uid=?2 AND started>=?1
  ), groups AS (
- SELECT thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures,
+ SELECT uid,thread,min(started) first,max(started) latest,count(*) n,sum(outcome IN ('failed','interrupted')) failures,
+ max(CASE WHEN kind='user' AND preview<>'' THEN started ELSE 0 END) last_input,
  sum(tokens) tokens,sum(cost) cost,
  sum(kind='user') user_inputs,sum(kind='continuation') continuations,sum(kind='redacted') redacted,
  sum(kind='skipped' OR kind LIKE 'skipped_%') skipped
- FROM matched GROUP BY thread ORDER BY latest DESC,thread LIMIT 41 OFFSET ?)
- SELECT g.thread,g.first,g.latest,g.n,g.failures,g.tokens,g.cost,g.user_inputs,g.continuations,g.redacted,g.skipped,
-	coalesce((SELECT substr(r.preview,1,64) FROM matched r WHERE r.thread=g.thread AND r.preview<>'' ORDER BY r.started,r.id LIMIT 1),'')
- FROM groups g ORDER BY g.latest DESC,g.thread`, uid, s.settings.Load().cutoff(), page*40)
+ FROM matched GROUP BY thread ORDER BY last_input DESC,latest DESC,thread LIMIT 41 OFFSET ?)
+ SELECT g.thread,g.first,g.latest,g.last_input,g.n,g.failures,g.tokens,g.cost,g.user_inputs,g.continuations,g.redacted,g.skipped,`+conversationExcerpts+`
+ FROM groups g ORDER BY g.last_input DESC,g.latest DESC,g.thread`, s.settings.Load().cutoff(), uid, page*40)
 	if err != nil {
 		return nil, err
 	}
 	return readRecords(rows, func(v *conversation) error {
-		return rows.Scan(&v.Thread, &v.First, &v.Latest, &v.Count, &v.Failures, &v.Tokens, &v.Cost, &v.UserInputs, &v.Continuations, &v.Redacted, &v.Skipped, &v.Preview)
+		var samples string
+		if err := rows.Scan(&v.Thread, &v.First, &v.Latest, &v.LastInput, &v.Count, &v.Failures, &v.Tokens, &v.Cost, &v.UserInputs, &v.Continuations, &v.Redacted, &v.Skipped, &v.Preview, &samples); err != nil {
+			return err
+		}
+		return json.Unmarshal([]byte(samples), &v.Recent)
 	})
 }
 
