@@ -36,7 +36,7 @@ func (s *Syncer) applySub2APIBillingTemplate(ctx context.Context, channel *Chann
 		return false, nil
 	}
 	if status < 200 || status >= 300 {
-		return false, fmt.Errorf("上游返回 HTTP %d", status)
+		return false, upstreamHTTPError(status)
 	}
 	if object := strings.TrimSpace(payload.Object); object != "" && object != "sub2api.key_billing" {
 		state.resetCandidate()

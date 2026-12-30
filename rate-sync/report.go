@@ -15,11 +15,20 @@ const (
 	reportStatusSkipped = "暂不自动"
 	reportStatusFailed  = "失败"
 
+	reportStatusNormal      = "自动同步正常"
+	reportStatusRecheck     = "已核价待复查"
+	reportStatusQueued      = "排队核账"
+	reportStatusLimited     = "上游限流待重试"
+	reportStatusFirstBill   = "等待首次计费"
+	reportStatusManual      = "手动维护"
+	reportStatusUnsupported = "尚未支持取价"
+	reportStatusDenied      = "上游权限异常"
+	reportStatusDeleted     = "上游分组已删除"
+
 	reportAccountSourceProbe    = "自动探测"
 	reportAccountSourceUpstream = "上游同步"
 	reportAccountSourceUsage    = "请求计算"
 	reportAccountSourceBalance  = "余额对账"
-	reportAccountSourceManual   = "手动维护"
 )
 
 type syncReport struct {
@@ -250,11 +259,16 @@ func (r *syncReport) markPendingGroups(status, window, detail string) {
 	}
 }
 
+func reportFailure(status string) bool {
+	return status == reportStatusFailed || status == reportStatusDenied || status == reportStatusDeleted || status == reportStatusUnsupported
+}
+
 func reportStatusRank(status string) int {
-	switch status {
-	case reportStatusFailed:
+	if reportFailure(status) {
 		return 6
-	case reportStatusSkipped:
+	}
+	switch status {
+	case reportStatusSkipped, reportStatusRecheck, reportStatusQueued, reportStatusLimited, reportStatusFirstBill, reportStatusManual:
 		return 5
 	case reportStatusUpdated:
 		return 4
@@ -267,6 +281,37 @@ func reportStatusRank(status string) int {
 	default:
 		return 0
 	}
+}
+
+// 同一账户的多个分组绑定共享一次取价结果。只有本轮核实或写回的倍率计入自动同步正常。
+func (r *syncReport) accountStatusSummary() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	seen := make(map[int64]bool)
+	counts := make(map[string]int)
+	for _, row := range r.rows {
+		if seen[row.accountID] {
+			continue
+		}
+		seen[row.accountID] = true
+		status := row.status
+		if status == reportStatusStable || status == reportStatusUpdated {
+			status = reportStatusNormal
+		}
+		counts[status]++
+	}
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "%s=%d", reportStatusNormal, counts[reportStatusNormal])
+	for _, status := range []string{
+		reportStatusRecheck, reportStatusQueued, reportStatusFirstBill, reportStatusLimited,
+		reportStatusManual, reportStatusUnsupported, reportStatusDeleted, reportStatusDenied,
+		reportStatusChecked, reportStatusPreview, reportStatusSkipped, reportStatusPending, reportStatusFailed,
+	} {
+		if counts[status] != 0 {
+			fmt.Fprintf(&summary, " %s=%d", status, counts[status])
+		}
+	}
+	return summary.String()
 }
 
 func (s *Syncer) logSyncReport(report *syncReport) {

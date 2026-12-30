@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 )
 
@@ -191,16 +192,49 @@ func (s *Syncer) collectCheckResults(results <-chan channelCheckResult, stats sy
 			report.markChannel(result.channel, reportStatusChecked)
 			continue
 		}
-		var skipped skipError
-		if errors.As(result.err, &skipped) {
+		status := accountErrorStatus(result.err)
+		report.markChannel(result.channel, status)
+		if !reportFailure(status) {
 			stats.skipped++
-			report.markChannel(result.channel, reportStatusSkipped)
-			s.logger.Printf("[%s] 暂不自动: %v", channelLabel(result.channel), result.err)
+			if status == reportStatusRecheck {
+				s.logger.Printf("[%s] 已核价待复查，等待新请求或定期核账", channelLabel(result.channel))
+			} else {
+				s.logger.Printf("[%s] 本轮跳过: %v", channelLabel(result.channel), result.err)
+			}
 			continue
 		}
 		stats.failed++
-		report.markChannel(result.channel, reportStatusFailed)
 		s.logger.Printf("[%s] 同步失败: %v", channelLabel(result.channel), result.err)
 	}
 	return stats
+}
+
+func accountErrorStatus(err error) string {
+	var limited logLimitError
+	var skipped skipError
+	var denied billingGroupError
+	var status upstreamHTTPError
+	switch {
+	case errors.As(err, &denied):
+		if denied == "GROUP_DELETED" {
+			return reportStatusDeleted
+		}
+		return reportStatusDenied
+	case errors.As(err, &status):
+		switch status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return reportStatusDenied
+		case http.StatusTooManyRequests:
+			return reportStatusLimited
+		}
+	case errors.As(err, &limited):
+		return reportStatusLimited
+	case errors.As(err, &skipped):
+		switch skipped {
+		case reportStatusRecheck, reportStatusQueued, reportStatusLimited, reportStatusFirstBill, reportStatusUnsupported:
+			return string(skipped)
+		}
+		return reportStatusSkipped
+	}
+	return reportStatusFailed
 }

@@ -192,8 +192,7 @@ func accountResultLabel(statuses, sources []string, previousRate float64) string
 
 func accountResultShowsPrevious(statuses []string) bool {
 	for _, status := range statuses {
-		switch status {
-		case reportStatusUpdated, reportStatusPreview, reportStatusFailed:
+		if status == reportStatusUpdated || status == reportStatusPreview || reportFailure(status) {
 			return true
 		}
 	}

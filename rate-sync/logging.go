@@ -96,15 +96,25 @@ func classifyLogLine(line string) logStatus {
 	message := line[logTimestampEnd(line):]
 
 	if strings.Contains(message, "同步检查完成:") {
-		if summaryCount(message, "失败") > 0 {
-			return logStatusFail
+		for _, status := range []string{reportStatusFailed, reportStatusDenied, reportStatusDeleted, reportStatusUnsupported} {
+			if summaryCount(message, status) > 0 {
+				return logStatusFail
+			}
 		}
-		if summaryCount(message, "暂不自动") > 0 {
-			return logStatusSkip
+		for _, status := range []string{reportStatusSkipped, reportStatusLimited, reportStatusFirstBill, reportStatusQueued, reportStatusPending} {
+			if summaryCount(message, status) > 0 {
+				return logStatusSkip
+			}
+		}
+		if strings.Contains(message, reportStatusNormal+"=") && summaryCount(message, reportStatusNormal) == 0 {
+			return logStatusInfo
 		}
 		return logStatusOK
 	}
 
+	if strings.Contains(message, "] 本轮跳过:") {
+		return logStatusSkip
+	}
 	if containsAny(message,
 		"启动失败",
 		"同步周期失败",

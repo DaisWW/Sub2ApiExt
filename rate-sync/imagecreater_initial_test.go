@@ -100,7 +100,7 @@ func TestImageCreaterManualAccountsKeepCurrentRates(t *testing.T) {
 	if upstreamCalls.Load() != 0 || puts.Load() != 0 {
 		t.Fatalf("manual accounts were probed or updated: upstream=%d puts=%d", upstreamCalls.Load(), puts.Load())
 	}
-	if !strings.Contains(output.String(), "暂不自动｜手动维护") {
+	if !strings.Contains(output.String(), "手动维护=4") || strings.Contains(output.String(), "暂不自动｜手动维护") {
 		t.Fatalf("manual status missing from account report:\n%s", output.String())
 	}
 }

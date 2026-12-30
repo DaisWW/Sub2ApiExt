@@ -358,7 +358,7 @@ func TestAccountTargetSyncsUnlistedHostsWithDefaultRechargeDiscount(t *testing.T
 	if strings.Contains(output.String(), "白名单未包含上游主机") {
 		t.Fatalf("unlisted host was skipped:\n%s", output.String())
 	}
-	if !strings.Contains(output.String(), "已检查=2") || !strings.Contains(output.String(), "暂不自动=0") {
+	if !strings.Contains(output.String(), "已检查=2 自动同步正常=2") {
 		t.Fatalf("unlisted host was not checked:\n%s", output.String())
 	}
 	gotRates := make([]float64, 0, 2)
@@ -389,7 +389,7 @@ func TestManualAccountBaseURLFiltersAnyUpstream(t *testing.T) {
 	if len(remaining) != 1 || remaining[0].AccountID != automatic.AccountID || stats.checked != 1 || stats.skipped != 1 {
 		t.Fatalf("remaining=%+v stats=%+v", remaining, stats)
 	}
-	if !strings.Contains(strings.Join(report.tableLines(), "\n"), "暂不自动｜手动维护") {
+	if !strings.Contains(report.tableLines()[2], "手动维护") || strings.Contains(report.tableLines()[2], "暂不自动") {
 		t.Fatal("manual account is missing from the report")
 	}
 }
@@ -842,7 +842,7 @@ func TestNewAPILogRatioDoesNotUpdateWithoutValidGroupRatio(t *testing.T) {
 			if putCount != 0 || state.CandidateUpstreamRate != 0 || state.CandidateCount != 0 {
 				t.Fatalf("unsafe rate was used, puts=%d state=%+v", putCount, state)
 			}
-			if !strings.Contains(output.String(), "检查正常=0 暂不自动=0 失败=1") {
+			if !strings.Contains(output.String(), "自动同步正常=0 失败=1") {
 				t.Fatalf("unexpected log:\n%s", output.String())
 			}
 		})
@@ -884,7 +884,7 @@ func TestNewAPIPricingFailsWithoutLiveBillingLog(t *testing.T) {
 		t.Fatalf("stale evidence was preserved: %+v", state)
 	}
 	if !strings.Contains(output.String(), "实时计费日志接口限流") ||
-		!strings.Contains(output.String(), "检查正常=0 暂不自动=0 失败=1") {
+		!strings.Contains(output.String(), "自动同步正常=0 上游限流待重试=1") {
 		t.Fatalf("missing live-check failure log:\n%s", output.String())
 	}
 }
@@ -1151,7 +1151,7 @@ func TestNewAPIPricingDoesNotGuessWithoutBillingLog(t *testing.T) {
 		t.Fatalf("unexpected result, puts=%d state=%+v", putCount, state)
 	}
 	if modelCalls != 0 || !strings.Contains(output.String(), "尚无已计费的真实请求日志") ||
-		!strings.Contains(output.String(), "检查正常=0 暂不自动=0 失败=1") {
+		!strings.Contains(output.String(), "自动同步正常=0 等待首次计费=1") {
 		t.Fatalf("unsafe fallback used, modelCalls=%d:\n%s", modelCalls, output.String())
 	}
 }
@@ -1353,7 +1353,7 @@ func TestUnavailableNewAPILogIsReportedWithoutChangingRate(t *testing.T) {
 	if err := syncer.RunOnce(context.Background(), time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if putCount != 0 || !strings.Contains(output.String(), "检查正常=0 暂不自动=0 失败=1") {
+	if putCount != 0 || !strings.Contains(output.String(), "自动同步正常=0 上游权限异常=1") {
 		t.Fatalf("unexpected result, puts=%d:\n%s", putCount, output.String())
 	}
 }
@@ -1380,7 +1380,7 @@ func TestKnownTemplateNetworkFailureIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(output.String(), "同步失败: 已识别模板 sub2api_usage 请求失败: 上游返回 HTTP 500") ||
-		!strings.Contains(output.String(), "检查正常=0 暂不自动=0 失败=1") {
+		!strings.Contains(output.String(), "自动同步正常=0 失败=1") {
 		t.Fatalf("unexpected log:\n%s", output.String())
 	}
 }

@@ -76,11 +76,14 @@ func (s *Syncer) runCycle(ctx context.Context, now time.Time) (bool, error) {
 			return false, err
 		}
 	}
-	s.logger.Printf(
-		"同步检查完成: 可用绑定=%d 已检查=%d 检查正常=%d 暂不自动=%d 失败=%d 耗时=%s",
-		len(channels), stats.checked, stats.normal, stats.skipped, stats.failed,
-		time.Since(startedAt).Round(time.Millisecond),
-	)
+	var summary string
+	if report.target == "account" {
+		summary = report.accountStatusSummary()
+	} else {
+		summary = fmt.Sprintf("检查正常=%d 暂不自动=%d 失败=%d", stats.normal, stats.skipped, stats.failed)
+	}
+	s.logger.Printf("同步检查完成: 可用绑定=%d 已检查=%d %s 耗时=%s",
+		len(channels), stats.checked, summary, time.Since(startedAt).Round(time.Millisecond))
 	s.logSyncReport(report)
 	return report.healthy(), nil
 }
@@ -151,9 +154,8 @@ func (s *Syncer) filterManualAccounts(channels []Channel, report *syncReport) ([
 		skipped[channel.AccountID] = true
 		stats.checked++
 		stats.skipped++
-		report.setAccountSource(channel.AccountID, reportAccountSourceManual)
-		report.markChannel(channel, reportStatusSkipped)
-		s.logger.Printf("[%s] 暂不自动: 已配置手动维护，保留当前账户倍率 %.4f", channelLabel(channel), channel.AccountRateMultiplier)
+		report.markChannel(channel, reportStatusManual)
+		s.logger.Printf("[%s] 手动维护，保留当前账户倍率 %.4f", channelLabel(channel), channel.AccountRateMultiplier)
 	}
 	return remaining, stats
 }

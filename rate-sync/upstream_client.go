@@ -16,6 +16,12 @@ import (
 
 const responseLimit = 1024 * 1024
 
+type upstreamHTTPError int
+
+func (e upstreamHTTPError) Error() string {
+	return fmt.Sprintf("上游返回 HTTP %d", e)
+}
+
 func (s *Syncer) fetchUpstreamJSON(ctx context.Context, channel *Channel, path, rawQuery string, target any) (int, error) {
 	return s.fetchUpstreamJSONWithLimit(ctx, channel, path, rawQuery, responseLimit, target)
 }

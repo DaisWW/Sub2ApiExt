@@ -15,6 +15,9 @@ var errMarketScope = errors.New("上游 billing 仅返回市场 Key 作用域倍
 type logLimitError struct{ retryAt int64 }
 
 func (e logLimitError) Error() string {
+	if e.retryAt > 0 {
+		return "NewAPI 实时计费日志接口限流（HTTP 429），等待至 " + time.UnixMilli(e.retryAt).Format(time.DateTime)
+	}
 	return "NewAPI 实时计费日志接口限流（HTTP 429）"
 }
 
@@ -65,21 +68,21 @@ func (state *RuleState) marketLogDue(ch *Channel) int64 {
 	return due
 }
 
-func (state *RuleState) logWait(now time.Time, ch *Channel, market bool) skipError {
+func (state *RuleState) logWait(now time.Time, ch *Channel, market bool) error {
 	retryAt := state.LogRetryAt
 	if market && ch.marketLogs != nil {
 		retryAt = max(retryAt, ch.marketLogs.retryAt)
 	}
 	if now.UnixMilli() < retryAt {
-		return skipError("计费日志限流，等待至 " + time.UnixMilli(retryAt).Format(time.DateTime))
+		return fmt.Errorf("%w，等待至 %s", skipError(reportStatusLimited), time.UnixMilli(retryAt).Format(time.DateTime))
 	}
 	if market && state.marketLogDue(ch) > now.UnixMilli() {
-		return skipError("市场账号空闲，等待新请求或定期核账")
+		return skipError(reportStatusRecheck)
 	}
 	if market && ch.marketLogs != nil && ch.marketLogs.retryAt != 0 && ch.marketLogs.accountID != ch.AccountID {
-		return skipError("同站市场账号轮流核账，等待下一轮")
+		return skipError(reportStatusQueued)
 	}
-	return ""
+	return nil
 }
 
 const (
@@ -125,7 +128,7 @@ func (s *Syncer) applyNewAPITemplate(ctx context.Context, channel *Channel, stat
 		return s.applyNewAPIBillingLog(ctx, channel, state, nil)
 	}
 	if status < 200 || status >= 300 {
-		return false, fmt.Errorf("上游返回 HTTP %d", status)
+		return false, upstreamHTTPError(status)
 	}
 	if !pricing.Success {
 		return false, nil
@@ -173,12 +176,8 @@ func (s *Syncer) fetchNewAPIBillingLog(ctx context.Context, channel *Channel) (n
 	if err != nil {
 		return newAPITokenLog{}, fmt.Errorf("读取 NewAPI Key 请求日志: %w", err)
 	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden ||
-		status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
-		return newAPITokenLog{}, fmt.Errorf("NewAPI 无法使用渠道 Key 读取实时计费日志（HTTP %d）", status)
-	}
 	if status < 200 || status >= 300 {
-		return newAPITokenLog{}, fmt.Errorf("读取 NewAPI 实时计费日志返回 HTTP %d", status)
+		return newAPITokenLog{}, fmt.Errorf("读取 NewAPI 实时计费日志: %w", upstreamHTTPError(status))
 	}
 	if !logs.Success {
 		return newAPITokenLog{}, fmt.Errorf("NewAPI 实时计费日志响应无效")
@@ -198,7 +197,7 @@ func latestNewAPIBillingLog(logs []newAPITokenLog) (newAPITokenLog, error) {
 		}
 	}
 	if latest == -1 {
-		return newAPITokenLog{}, fmt.Errorf("NewAPI 尚无已计费的真实请求日志，等待该 Key 产生正常请求")
+		return newAPITokenLog{}, fmt.Errorf("%w，NewAPI 尚无已计费的真实请求日志", skipError(reportStatusFirstBill))
 	}
 	if strings.TrimSpace(logs[latest].Group) == "" {
 		return newAPITokenLog{}, fmt.Errorf("NewAPI 最新计费日志缺少价格组，无法完成本轮实时检查")

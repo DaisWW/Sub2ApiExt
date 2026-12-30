@@ -61,14 +61,14 @@ func TestMarketLogSchedule(t *testing.T) {
 		wantStatus string
 	}{
 		{0, false, false, 1, reportStatusStable},
-		{1, false, false, 1, reportStatusSkipped},
-		{14, false, false, 1, reportStatusSkipped},
+		{1, false, false, 1, "已核价待复查"},
+		{14, false, false, 1, "已核价待复查"},
 		{15, false, false, 2, reportStatusStable},
 		{16, true, false, 3, reportStatusStable},
-		{17, true, true, 4, reportStatusFailed},
-		{18, false, false, 4, reportStatusSkipped},
+		{17, true, true, 4, "上游限流待重试"},
+		{18, false, false, 4, "上游限流待重试"},
 		{19, false, false, 5, reportStatusStable},
-		{20, false, false, 5, reportStatusSkipped},
+		{20, false, false, 5, "已核价待复查"},
 	} {
 		now := start.Add(time.Duration(step.minute) * time.Minute)
 		if step.newRequest {
@@ -83,6 +83,9 @@ func TestMarketLogSchedule(t *testing.T) {
 		row := report.rows[channelStateKey(&ch)]
 		if calls != step.wantCalls || row.status != step.wantStatus || row.hasExpected != (step.wantStatus == reportStatusStable) {
 			t.Fatalf("minute %d calls=%d status=%s expected=%t", step.minute, calls, row.status, row.hasExpected)
+		}
+		if report.healthy() != row.hasExpected || row.hasUpstream != row.hasExpected || !strings.Contains(report.tableLines()[2], step.wantStatus) {
+			t.Fatalf("minute %d incorrect health or billing evidence: %s", step.minute, report.tableLines()[2])
 		}
 		if err := s.store.Save(s.state); err != nil {
 			t.Fatal(err)
@@ -112,7 +115,7 @@ func TestSharedMarketLogLimit(t *testing.T) {
 	}
 	wait := func(index int, at time.Time) bool {
 		ch := &channels[index]
-		return s.ruleStateFor(ch, "account").logWait(at, ch, true) != ""
+		return s.ruleStateFor(ch, "account").logWait(at, ch, true) != nil
 	}
 	first := s.ruleStateFor(&idle, "account")
 	first.LogRetryAt = now.Add(time.Minute).UnixMilli()
@@ -130,7 +133,7 @@ func TestSharedMarketLogLimit(t *testing.T) {
 	if wait(0, next) || !wait(1, next) {
 		t.Fatal("an overdue idle account was starved by a failed active account")
 	}
-	if first.logWait(next, &channels[0], false) != "" {
+	if first.logWait(next, &channels[0], false) != nil {
 		t.Fatal("ordinary keys must not share the market queue")
 	}
 	channels[0].APIKey = "changed"
@@ -159,5 +162,65 @@ func TestBillingGroupDenial(t *testing.T) {
 				t.Fatalf("group denial: %v candidate=%d", err, state.CandidateCount)
 			}
 		})
+	}
+}
+
+func TestAccountSyncStatus(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected write to %s", r.URL.Path)
+		}
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		switch {
+		case key == "normal" && r.URL.Path == "/v1/sub2api/billing":
+			w.WriteHeader(http.StatusForbidden)
+		case key == "normal" && r.URL.Path == "/v1/usage":
+			fmt.Fprint(w, `{"usage":{"today":{"cost":10,"actual_cost":0.5}}}`)
+		case key == "deleted" && r.URL.Path == "/v1/sub2api/billing":
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":"GROUP_DELETED","message":"sensitive"}`)
+		case key == "denied" && r.URL.Path == "/v1/usage":
+			w.WriteHeader(http.StatusForbidden)
+		case key == "empty" && r.URL.Path == "/api/pricing":
+			fmt.Fprint(w, `{"success":true}`)
+		case key == "empty" && r.URL.Path == "/api/log/token":
+			fmt.Fprint(w, `{"success":true,"data":[]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer upstream.Close()
+	var channels []Channel
+	for i, name := range []string{"normal", "deleted", "denied", "empty", "unknown", "manual"} {
+		ch := testChannel(upstream.URL, 1)
+		ch.AccountID += int64(i)
+		ch.AccountName, ch.APIKey = name, name
+		ch.AccountRateMultiplier = 0.05
+		if name == "manual" {
+			ch.BaseURL = "https://manual.invalid"
+		}
+		channels = append(channels, ch)
+		ch.Group.ID++
+		channels = append(channels, ch)
+	}
+	s := newAccountTestSyncer(t, &staticChannelSource{channels: channels}, upstream.URL, false, "", 1)
+	s.config.ManualAccountBaseURLs = map[string]bool{"https://manual.invalid": true}
+	var output strings.Builder
+	t.Setenv("RATE_SYNC_LOG_COLOR", "never")
+	s.logger = newStatusLogger(&output)
+	healthy, err := s.runCycle(context.Background(), time.Now())
+	if err != nil || !healthy {
+		t.Fatalf("healthy=%v err=%v", healthy, err)
+	}
+	logs := output.String()
+	for _, want := range []string{"[FAIL] 同步检查完成: 可用绑定=12 已检查=6 自动同步正常=1", "等待首次计费=1",
+		"上游分组已删除=1", "上游权限异常=1", "尚未支持取价=1", "手动维护=1", "上游分组已删除｜原 0.0500", "上游权限异常｜原 0.0500", "稳定｜请求计算"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("missing %q in logs:\n%s", want, logs)
+			break
+		}
+	}
+	if strings.Contains(logs, "sensitive") || strings.Contains(logs, "暂不自动") || strings.Contains(logs, "[FAIL] [empty") {
+		t.Fatalf("misleading or unsafe status:\n%s", logs)
 	}
 }

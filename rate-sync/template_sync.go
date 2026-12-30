@@ -43,16 +43,15 @@ func (s *Syncer) tryDirectAccountTemplate(
 	for _, template := range []string{templateSub2APIBilling, templateNewAPIRatio} {
 		if template == templateNewAPIRatio {
 			wait := state.logWait(now, channel, market)
-			if market && (wait == "" || (state.MarketLogCheckedAt == 0 && state.MarketLogQueuedAt == 0)) {
+			if market && (wait == nil || (state.MarketLogCheckedAt == 0 && state.MarketLogQueuedAt == 0)) {
 				// 新账号排队，失败的账号保留补查并让同站等待更久的账号先查。
 				state.MarketLogQueuedAt = now.UnixMilli()
 			}
-			if wait != "" {
+			if wait != nil {
 				if state.Template == templateUsageRatio {
 					return false, wait
 				}
 				state.resetCandidate()
-				report.setAccountSource(channel.AccountID, string(wait))
 				return true, wait
 			}
 		}
@@ -160,7 +159,7 @@ func (s *Syncer) tryUsageAccountTemplate(
 	if directErr != nil {
 		return directErr
 	}
-	return skipError("未匹配 sub2api_billing、newapi_pricing 或 sub2api_usage 模板，保持当前手动倍率")
+	return skipError(reportStatusUnsupported)
 }
 
 func accountSourceForTemplate(template string) string {
@@ -197,7 +196,7 @@ func (s *Syncer) applyUsageTemplate(ctx context.Context, channel *Channel, state
 		return false, nil
 	}
 	if status < 200 || status >= 300 {
-		return false, fmt.Errorf("上游返回 HTTP %d", status)
+		return false, upstreamHTTPError(status)
 	}
 	if payload.Usage == nil || payload.Usage.Today == nil {
 		return false, nil
