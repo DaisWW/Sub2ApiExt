@@ -364,7 +364,8 @@ function Build-ExtensionImage {
         [Parameter(Mandatory = $true)][string]$Context,
         [Parameter(Mandatory = $true)][string]$Dockerfile,
         [Parameter(Mandatory = $true)][string]$Image,
-        [Parameter(Mandatory = $true)][string[]]$Containers
+        [Parameter(Mandatory = $true)][string[]]$Containers,
+        [string[]]$OptionalBuildArguments = @()
     )
 
     $previousIds = @(foreach ($name in $Containers) {
@@ -387,7 +388,16 @@ function Build-ExtensionImage {
     }
 
     Write-Host "Building $Image..." -ForegroundColor Cyan
-    Invoke-ExtensionDocker -Arguments @('build', '--file', $Dockerfile, '--tag', $Image, $Context)
+    $build = @('build', '--file', $Dockerfile, '--tag', $Image)
+    if ($OptionalBuildArguments.Count) {
+        try {
+            Invoke-ExtensionDocker -Arguments ($build + $OptionalBuildArguments + $Context)
+            return
+        } catch {
+            Write-Warning "Optional upgrade failed for $Image. Rebuilding with the pinned version."
+        }
+    }
+    Invoke-ExtensionDocker -Arguments ($build + $Context)
 }
 
 function Start-ExtensionCompose {

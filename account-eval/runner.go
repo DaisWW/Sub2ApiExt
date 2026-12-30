@@ -185,7 +185,9 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 			runAccount := func(list []Result) {
 				worker := accountWorker{Engine: e, upstream: Evaluator{allowPrivate: e.allowPrivate, direct: newDirectClient(e.allowPrivate)}}
 				defer worker.upstream.direct.CloseIdleConnections()
-				for _, cell := range list {
+				for len(list) > 0 {
+					cell := list[0]
+					list = list[1:]
 					if workerCtx.Err() != nil {
 						return
 					}
@@ -226,12 +228,17 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 						out.Error = "服务停止或任务被取消"
 					}
 					persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					if err := e.store.finish(persistCtx, out); err != nil {
-						persistCancel()
+					if f := r.Settings.Fingerprint; f != nil && f.Recheck && out.Question == 0 && out.Status == "completed" &&
+						(out.Fingerprint.Verdict == "low" || out.Fingerprint.Verdict == "mismatch") {
+						list, err = e.store.queueRechecks(persistCtx, out)
+					} else {
+						err = e.store.finish(persistCtx, out)
+					}
+					persistCancel()
+					if err != nil {
 						failed(err)
 						return
 					}
-					persistCancel()
 				}
 			}
 			for list := range work {

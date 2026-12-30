@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
+	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -17,6 +20,8 @@ type FingerprintOptions struct {
 	Rounds      int    `json:"rounds"`
 	Parallel    int    `json:"parallel"`
 	Strict      bool   `json:"strict"`
+	Recheck     bool   `json:"recheck,omitempty"`
+	Tokenizer   bool   `json:"tokenizer,omitempty"`
 	NoStream    bool   `json:"no_stream"`
 	ServiceTier string `json:"service_tier,omitempty"`
 }
@@ -28,6 +33,9 @@ func (f FingerprintOptions) validate() error {
 	if f.Strict && f.Count != 3 {
 		return fmt.Errorf("严格模式需要每轮 3 个样本")
 	}
+	if f.Recheck && (f.Count != 3 || f.Rounds != 1) {
+		return fmt.Errorf("存疑复查需要 1 轮、每轮 3 个样本")
+	}
 	switch f.ServiceTier {
 	case "", "default", "flex", "fast", "ultrafast":
 		return nil
@@ -38,7 +46,11 @@ func (f FingerprintOptions) validate() error {
 
 func (f FingerprintOptions) plan() (Suite, [][]FingerprintChallenge, error) {
 	suite := Suite{Name: "指纹识别"}
-	rounds := make([][]FingerprintChallenge, f.Rounds)
+	n := f.Rounds
+	if f.Recheck {
+		n = 3
+	}
+	rounds := make([][]FingerprintChallenge, n)
 	for i := range rounds {
 		challenges, err := lmfpd.GenerateChallenges(f.Count)
 		if err != nil {
@@ -50,7 +62,19 @@ func (f FingerprintOptions) plan() (Suite, [][]FingerprintChallenge, error) {
 	return suite, rounds, nil
 }
 
+var fingerprintSDK = func() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/Ikaleio/dubias/sdk/go" {
+				return dep.Version
+			}
+		}
+	}
+	return ""
+}()
+
 type fingerprintEnvironment struct {
+	SDK   string `json:"sdk,omitempty"`
 	State string `json:"state"`
 	Build string `json:"build,omitempty"`
 }
@@ -93,31 +117,41 @@ func (f *fingerprintLibrary) prepare(ctx context.Context) (*lmfpd.Detector, erro
 }
 
 type FingerprintSample struct {
-	Reused       bool   `json:"reused,omitempty"`
-	FailureStage string `json:"failure_stage,omitempty"`
-	OutputKnown  bool   `json:"output_known,omitempty"`
-	Model        string `json:"model,omitempty"`
-	Status       string `json:"status"`
-	Error        string `json:"error,omitempty"`
-	Text         string `json:"text,omitempty"`
-	Count        int    `json:"count"`
-	DurationMS   int64  `json:"duration_ms"`
-	InputTokens  int64  `json:"input_tokens"`
-	OutputTokens int64  `json:"output_tokens"`
+	Replacement  *FingerprintChallenge `json:"replacement,omitempty"`
+	Abnormal     bool                  `json:"abnormal,omitempty"`
+	Capped       bool                  `json:"capped,omitempty"`
+	Reused       bool                  `json:"reused,omitempty"`
+	FailureStage string                `json:"failure_stage,omitempty"`
+	OutputKnown  bool                  `json:"output_known,omitempty"`
+	Model        string                `json:"model,omitempty"`
+	Status       string                `json:"status"`
+	Error        string                `json:"error,omitempty"`
+	Text         string                `json:"text,omitempty"`
+	Count        int                   `json:"count"`
+	DurationMS   int64                 `json:"duration_ms"`
+	InputTokens  int64                 `json:"input_tokens"`
+	OutputTokens int64                 `json:"output_tokens"`
 }
 
 type FingerprintResult struct {
-	Build     string              `json:"build"`
-	Collected int                 `json:"collected"`
-	Samples   []FingerprintSample `json:"samples,omitempty"`
-	Analysis  *lmfpd.Analysis     `json:"analysis,omitempty"`
+	SDK            string              `json:"sdk,omitempty"`
+	Verdict        string              `json:"verdict,omitempty"`
+	Leader         string              `json:"leader,omitempty"`
+	ReferenceModel string              `json:"reference_model,omitempty"`
+	Tokenizer      *tokenizerReport    `json:"tokenizer,omitempty"`
+	Build          string              `json:"build"`
+	Collected      int                 `json:"collected"`
+	Samples        []FingerprintSample `json:"samples,omitempty"`
+	Analysis       *lmfpd.Analysis     `json:"analysis,omitempty"`
 }
 
 func (cell *Result) recordFingerprintSample(index int, r Result) {
 	report := cell.Fingerprint
 	report.Samples[index] = FingerprintSample{
-		Status: r.Status, FailureStage: r.FailureStage, OutputKnown: r.OutputKnown,
+		Replacement: report.Samples[index].Replacement,
+		Status:      r.Status, FailureStage: r.FailureStage, OutputKnown: r.OutputKnown,
 		Model: r.Model, Error: r.Error, Text: r.Answer, Count: len(lmfpd.ParseNumbers(r.Answer)),
+		Capped:     r.capped,
 		DurationMS: r.DurationMS, InputTokens: r.InputTokens, OutputTokens: r.OutTokens,
 	}
 	report.Collected++
@@ -132,7 +166,7 @@ func (cell *Result) recordFingerprintSample(index int, r Result) {
 func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
 	f := s.Fingerprint
 	start := time.Now()
-	report := &FingerprintResult{Build: d.BuiltAt(), Samples: make([]FingerprintSample, len(challenges))}
+	report := &FingerprintResult{SDK: fingerprintSDK, Build: d.BuiltAt(), Samples: make([]FingerprintSample, len(challenges))}
 	previous := cell.Fingerprint
 	cell.Fingerprint = report
 	cell.Status = "running"
@@ -140,10 +174,14 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	cell.OutputKnown = true
 	for i := range report.Samples {
 		report.Samples[i].Status = "queued"
-		if previous != nil && i < len(previous.Samples) && previous.Samples[i].Reused {
-			report.Samples[i] = previous.Samples[i]
-			report.Collected++
-			cell.Model = report.Samples[i].Model
+		if previous != nil && i < len(previous.Samples) {
+			sample := previous.Samples[i]
+			report.Samples[i].Replacement = sample.Replacement
+			if sample.Reused {
+				report.Samples[i] = sample
+				report.Collected++
+				cell.Model = sample.Model
+			}
 		}
 	}
 	type collected struct {
@@ -169,7 +207,11 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 				if workCtx.Err() != nil {
 					return
 				}
-				q := Question{Prompt: challenges[index].Prompt, Format: "text"}
+				ch := report.Samples[index].challenge(challenges[index])
+				q := Question{Prompt: ch.Prompt, Format: "text"}
+				if !f.Strict {
+					q.numberLimit = ch.ExpectedCount
+				}
 				outcomes <- collected{index, e.ask(workCtx, cell.AccountID, s, q)}
 			}
 		}()
@@ -177,7 +219,7 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	go func() { wg.Wait(); close(outcomes) }()
 	outputs := make([]lmfpd.Output, len(challenges))
 	for i, ch := range challenges {
-		outputs[i].ExpectedCount = ch.ExpectedCount
+		outputs[i].ExpectedCount = report.Samples[i].challenge(ch).ExpectedCount
 		if report.Samples[i].Reused {
 			outputs[i].Text = report.Samples[i].Text
 		}
@@ -214,6 +256,13 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	if ctx.Err() != nil {
 		return cell, nil
 	}
+	for _, sample := range report.Samples {
+		if sample.Model != "" && sample.Model != cell.Model {
+			cell.Status, cell.FailureStage, cell.Error = "incomplete", "指纹评分", "本轮请求型号发生变化，请整轮重测"
+			cell.DurationMS = time.Since(start).Milliseconds()
+			return cell, nil
+		}
+	}
 	analysis, err := d.Analyze(outputs, f.Strict)
 	cell.Status = "completed"
 	report.Analysis = analysis
@@ -221,6 +270,9 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	case err != nil:
 		cell.FailureStage = "指纹评分"
 		cell.Status, cell.Error = "failed", "指纹评分失败，请检查参考库后重试"
+	case report.detectAbnormal():
+		cell.FailureStage = "指纹评分"
+		cell.Status, cell.Error = "incomplete", "样本分布异常，结果不可靠。重试时会为异常样本换题。"
 	case requestFailed:
 		cell.FailureStage = "采集样本"
 		cell.Status, cell.Error = "incomplete", "部分采样请求未完成，可展开样本查看原因"
@@ -228,24 +280,126 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 		cell.FailureStage = "指纹评分"
 		cell.Status, cell.Error = "incomplete", "有效数字样本不足，可查看原始回答"
 	}
+	if cell.Status == "completed" {
+		report.classify(cell.Model)
+		if f.Tokenizer && cell.Question == 0 {
+			// Publish the ranking before the optional usage probes finish.
+			cell.Status = "running"
+			cell.DurationMS = time.Since(start).Milliseconds()
+			persistCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			err := e.store.finish(persistCtx, cell)
+			stop()
+			if err != nil {
+				return cell, err
+			}
+			e.probeTokenizer(ctx, &cell, s)
+			cell.Status = "completed"
+		}
+	}
 	cell.DurationMS = time.Since(start).Milliseconds()
 	return cell, nil
 }
 
+func (s FingerprintSample) challenge(original FingerprintChallenge) FingerprintChallenge {
+	if s.Replacement != nil {
+		return *s.Replacement
+	}
+	return original
+}
+
+func (f *FingerprintResult) detectAbnormal() bool {
+	for i, d := range f.Analysis.Diagnostics {
+		if d.Accepted {
+			numbers := lmfpd.ParseNumbers(f.Samples[i].Text)
+			if len(numbers) > 0 && slices.Min(numbers) >= 200 {
+				f.Samples[i].Abnormal = true
+				f.Verdict = "abnormal"
+			}
+		}
+	}
+	return f.Verdict == "abnormal"
+}
+
+func (f *FingerprintResult) classify(requested string) {
+	a := f.Analysis
+	f.Leader = a.Prediction
+	// Use the same reference names as Dubias holdout/evaluate.ts.
+	known := func(model string) bool {
+		return slices.ContainsFunc(a.Results, func(c lmfpd.AnalysisResult) bool { return c.Model == model })
+	}
+	if !known(requested) {
+		alias := map[string]string{
+			"gpt-6.1-sol":               "gpt-6-astra",
+			"claude-haiku-4-5-20251001": "claude-haiku-4.5",
+			"claude-sonnet-4-6":         "claude-sonnet-4.6",
+			"claude-opus-4-6":           "claude-opus-4.6",
+			"claude-opus-4-7":           "claude-opus-4.7",
+			"claude-opus-4-8":           "claude-opus-4.8",
+			"claude-opus-5-5":           "claude-opus-5.5",
+		}[requested]
+		if alias != "" && known(alias) {
+			requested, f.ReferenceModel = alias, alias
+		}
+	}
+	if a.Decision != "scored" || a.Probability == nil {
+		return
+	}
+	switch {
+	case !known(requested):
+		f.Verdict = "unknown"
+	case *a.Probability < 0.75:
+		f.Verdict = "low"
+	case a.Prediction == requested:
+		f.Verdict = "match"
+	default:
+		f.Verdict = "mismatch"
+	}
+}
+
 // A retry owns its sample snapshot even if the parent is subsequently deleted.
-func reusableSamples(old *FingerprintResult, challenges []FingerprintChallenge) *FingerprintResult {
+func reusableSamples(old *FingerprintResult, challenges []FingerprintChallenge) (*FingerprintResult, error) {
 	if old == nil || len(old.Samples) != len(challenges) {
-		return nil
+		return nil, nil
 	}
 	report := &FingerprintResult{Samples: make([]FingerprintSample, len(challenges))}
+	used := map[int]bool{}
+	model := ""
 	for i, sample := range old.Samples {
-		report.Samples[i].Status = "queued"
-		if sample.Status != "completed" || sample.Text == "" || len(lmfpd.ParseNumbers(sample.Text)) != challenges[i].ExpectedCount {
+		if sample.Model != "" {
+			if model != "" && model != sample.Model {
+				return nil, nil
+			}
+			model = sample.Model
+		}
+		if !sample.Abnormal {
+			used[sample.challenge(challenges[i]).ExpectedCount] = true
+		}
+	}
+	for i, sample := range old.Samples {
+		ch := sample.challenge(challenges[i])
+		next := &report.Samples[i]
+		next.Status, next.Replacement = "queued", sample.Replacement
+		if sample.Abnormal {
+			// Three distinct lengths guarantee at least one free choice.
+			fresh, err := lmfpd.GenerateChallenges(3)
+			if err != nil {
+				return nil, err
+			}
+			for _, candidate := range fresh {
+				if !used[candidate.ExpectedCount] {
+					next.Replacement = &candidate
+					used[candidate.ExpectedCount] = true
+					break
+				}
+			}
+			continue
+		}
+		if sample.Status != "completed" || len(lmfpd.ParseNumbers(sample.Text)) < max(80, int(math.Ceil(float64(ch.ExpectedCount)*0.55))) {
 			continue
 		}
 		sample.Reused = true
-		report.Samples[i] = sample
+		*next = sample
 		report.Collected++
 	}
-	return report
+	return report, nil
 }

@@ -60,7 +60,7 @@ func TestStreamCompletionAndPartialAnswers(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Result{}
-			readAnswer(strings.NewReader(tc.body), true, tc.protocol, &r)
+			readAnswer(strings.NewReader(tc.body), true, tc.protocol, &r, 0)
 			if r.Status != tc.status || r.Answer != tc.answer {
 				t.Fatalf("got %+v", r)
 			}
@@ -70,7 +70,7 @@ func TestStreamCompletionAndPartialAnswers(t *testing.T) {
 		})
 	}
 	r := Result{}
-	readAnswer(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"visible"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5}}`), false, "gemini", &r)
+	readAnswer(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"hidden","thought":true},{"text":"visible"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":5}}`), false, "gemini", &r, 0)
 	if r.Status != "completed" || r.Answer != "visible" || r.InputTokens != 3 || r.OutTokens != 5 {
 		t.Fatalf("Gemini: %+v", r)
 	}
@@ -91,7 +91,7 @@ func TestUpstreamStreamDetection(t *testing.T) {
 			defer resp.Body.Close()
 			resp.Header.Set("Content-Type", tc.contentType)
 			var r Result
-			readUpstreamAnswer(resp, "responses", &r)
+			readUpstreamAnswer(resp, "responses", &r, 0)
 			if r.Status != tc.status || (tc.status == "completed" && r.Answer != "ok") {
 				t.Fatalf("stream detection: %+v", r)
 			}
@@ -111,7 +111,7 @@ func TestStreamTerminalEventSurvivesReadError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := iotest.DataErrReader(io.MultiReader(strings.NewReader(tc.body), iotest.ErrReader(io.ErrUnexpectedEOF)))
 			var r Result
-			readAnswer(body, true, tc.protocol, &r)
+			readAnswer(body, true, tc.protocol, &r, 0)
 			if r.Status != tc.status || r.Answer != tc.answer {
 				t.Fatalf("terminal result overwritten: %+v", r)
 			}
@@ -394,6 +394,7 @@ func TestBatchQueueParallelAccountsAndSequentialQuestions(t *testing.T) {
 	order := map[int64][]string{}
 	total, max := 0, 0
 	firstFinished := 0
+	bothStarted := make(chan struct{})
 	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(_ context.Context, id int64) (CredentialAccount, error) {
 		return CredentialAccount{Account: Account{ID: id}}, nil
 	}, evaluate: func(ctx context.Context, a CredentialAccount, _ Settings, q Question) Result {
@@ -410,10 +411,16 @@ func TestBatchQueueParallelAccountsAndSequentialQuestions(t *testing.T) {
 			max = total
 		}
 		order[a.ID] = append(order[a.ID], q.Prompt)
+		if q.Prompt == "one" && total == 2 {
+			close(bothStarted)
+		}
 		mu.Unlock()
-		select {
-		case <-time.After(20 * time.Millisecond):
-		case <-ctx.Done():
+		if q.Prompt == "one" {
+			// Hold the first request until both accounts enter, even on slow build hosts.
+			select {
+			case <-bothStarted:
+			case <-ctx.Done():
+			}
 		}
 		mu.Lock()
 		active[a.ID]--

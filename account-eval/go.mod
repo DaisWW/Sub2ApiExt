@@ -3,7 +3,7 @@ module github.com/DaisWW/Sub2ApiExt/account-eval
 go 1.23
 
 require (
-	github.com/Ikaleio/dubias/sdk/go v0.2.2
+	github.com/Ikaleio/dubias/sdk/go v0.4.0
 	github.com/lib/pq v1.10.9
 	golang.org/x/net v0.33.0
 	modernc.org/sqlite v1.34.5

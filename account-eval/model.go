@@ -10,9 +10,11 @@ import (
 )
 
 type Question struct {
-	Name   string `json:"name"`
-	Prompt string `json:"prompt"`
-	Format string `json:"format"`
+	numberLimit int
+	tokenizer   bool
+	Name        string `json:"name"`
+	Prompt      string `json:"prompt"`
+	Format      string `json:"format"`
 }
 
 type Suite struct {
@@ -84,6 +86,8 @@ type Run struct {
 }
 
 type Result struct {
+	capped       bool
+	cacheTokens  int64
 	FailureStage string             `json:"failure_stage,omitempty"`
 	OutputKnown  bool               `json:"output_known,omitempty"`
 	Fingerprint  *FingerprintResult `json:"fingerprint,omitempty"`

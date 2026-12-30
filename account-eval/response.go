@@ -11,11 +11,13 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+
+	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 )
 
 const responseLimit = 16 * 1024 * 1024
 
-func readUpstreamAnswer(resp *http.Response, protocol string, r *Result) {
+func readUpstreamAnswer(resp *http.Response, protocol string, r *Result, numberLimit int) {
 	body := bufio.NewReader(resp.Body)
 	stream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if !stream && protocol != "gemini" {
@@ -24,10 +26,10 @@ func readUpstreamAnswer(resp *http.Response, protocol string, r *Result) {
 		start := strings.TrimSpace(strings.TrimPrefix(string(prefix), "\ufeff"))
 		stream = strings.HasPrefix(start, "data:") || strings.HasPrefix(start, "event:") || strings.HasPrefix(start, ":")
 	}
-	readAnswer(body, stream, protocol, r)
+	readAnswer(body, stream, protocol, r, numberLimit)
 }
 
-func readAnswer(body io.Reader, stream bool, protocol string, r *Result) {
+func readAnswer(body io.Reader, stream bool, protocol string, r *Result, numberLimit int) {
 	r.Status = "failed"
 	limited := &io.LimitedReader{R: body, N: responseLimit + 1}
 	if !stream {
@@ -126,6 +128,14 @@ func readAnswer(body io.Reader, stream bool, protocol string, r *Result) {
 						r.Error = "输出结束原因：" + safeReason(reason)
 					}
 				case "message_stop":
+					return true
+				}
+			}
+			if numberLimit > 0 && r.Error == "" && answer.Len() >= 2*numberLimit && answer.Len() <= 32768 {
+				// A streamed digit may be the beginning of a larger integer.
+				text := strings.TrimRight(answer.String(), "0123456789")
+				if len(lmfpd.ParseNumbers(text)) >= numberLimit {
+					r.Status, r.capped = "completed", true
 					return true
 				}
 			}
@@ -263,6 +273,7 @@ func number(v any) int64       { n, _ := v.(float64); return int64(n) }
 func usage(u map[string]any, r *Result) {
 	if v, ok := u["input_tokens"]; ok {
 		r.InputTokens = number(v)
+		r.cacheTokens = number(u["cache_read_input_tokens"]) + number(u["cache_creation_input_tokens"])
 	}
 	if v, ok := u["output_tokens"].(float64); ok {
 		r.OutputKnown = true

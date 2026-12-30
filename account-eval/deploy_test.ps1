@@ -1,16 +1,16 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Load only the URL-discovery function; never execute deployment against real services.
+# Only load the pure deployment helpers. No Docker or live service access.
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot 'deploy.ps1'), [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw 'Deployment script did not parse.' }
-$definition = $ast.Find({ param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-EvalPublicUrl'
+$definitions = $ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -in 'Get-EvalPublicUrl', 'Get-DubiasUpdate'
 }, $false)
-. ([scriptblock]::Create($definition.Extent.Text))
+foreach ($definition in $definitions) { . ([scriptblock]::Create($definition.Extent.Text)) }
 
 $sub2api = [pscustomobject]@{ PostgresUser = 'test'; PostgresDatabase = 'test' }
 $script:TestUrls = @()
@@ -37,3 +37,21 @@ foreach ($url in @('file:///account-eval/', 'http://user:password@site.example/a
     if (-not $rejected) { throw "Invalid public URL was accepted: $url" }
 }
 Write-Output 'PASS: account-eval URL discovery, fresh-machine LAN fallback, configured domain and unsafe URL rejection.'
+
+function Invoke-RestMethod {
+    param($Uri, $TimeoutSec, $ErrorAction)
+    if ($script:broken -or ($script:failFirst -and $Uri -like 'https://goproxy.cn/*')) { throw 'Unavailable' }
+    return @{Version = $script:candidate}
+}
+$script:broken = $false
+$script:failFirst = $false
+$moduleFile = Join-Path $PSScriptRoot 'go.mod'
+foreach ($script:candidate in 'v0.0.1', 'v99.2.0-rc.1', 'v99.2.0+meta', 'latest', 'v99.2.0 extra') {
+    Assert-Equal (Get-DubiasUpdate $moduleFile) $null
+}
+$script:failFirst = $true
+$script:candidate = 'v0.99.0'
+Assert-Equal (Get-DubiasUpdate $moduleFile) $script:candidate
+$script:broken = $true
+Assert-Equal (Get-DubiasUpdate $moduleFile) $null
+Write-Output 'PASS: Dubias release selection, mirror fallback and unavailable registry.'

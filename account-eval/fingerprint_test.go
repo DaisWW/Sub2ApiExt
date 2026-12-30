@@ -61,6 +61,112 @@ func TestFingerprintOptionsAndProtocol(t *testing.T) {
 	}
 }
 
+func TestFingerprintVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		p         float64
+		verdict   string
+	}{
+		{"gpt-6-astra", .749, "low"},
+		{"gpt-6-astra", .75, "match"},
+		{"gpt-6.1-sol", .8, "match"},
+		{"claude-sonnet-4-6", .8, "mismatch"},
+		{"missing", .99, "unknown"},
+	} {
+		a := &lmfpd.Analysis{Decision: "scored", Probability: &tc.p, Prediction: "gpt-6-astra", Results: []lmfpd.AnalysisResult{{Model: "gpt-6-astra"}, {Model: "claude-sonnet-4.6"}}}
+		f := FingerprintResult{Analysis: a}
+		f.classify(tc.requested)
+		if f.Verdict != tc.verdict || f.Leader != a.Prediction {
+			t.Fatalf("%s %.3f: %s", tc.requested, tc.p, f.Verdict)
+		}
+	}
+}
+
+func TestFingerprintCappedStream(t *testing.T) {
+	stream := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"1 2 3\"}\n\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"42,\"}\n\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"12\"}\n\n"
+	var limited, normal Result
+	readAnswer(strings.NewReader(stream), true, "responses", &limited, 3)
+	readAnswer(strings.NewReader(stream), true, "responses", &normal, 0)
+	if limited.Status != "completed" || limited.Answer != "1 2 342," || !limited.capped || limited.OutputKnown || normal.Status != "incomplete" || normal.capped {
+		t.Fatal(limited, normal)
+	}
+}
+
+func TestFingerprintReplaceAbnormalOnly(t *testing.T) {
+	round := []FingerprintChallenge{{ExpectedCount: 300}, {ExpectedCount: 310}, {ExpectedCount: 320}}
+	report := &FingerprintResult{Samples: []FingerprintSample{
+		{Status: "completed", Text: strings.Repeat("199 ", 165)},
+		{Status: "completed", Text: strings.Repeat("200 ", 310)},
+		{Status: "completed", Text: strings.Repeat("11 ", 175)},
+	}, Analysis: &lmfpd.Analysis{Diagnostics: []lmfpd.Diagnostic{{Accepted: true}, {Accepted: true}, {}}}}
+	if !report.detectAbnormal() || !report.Samples[1].Abnormal || report.Samples[0].Abnormal {
+		t.Fatal("abnormal threshold")
+	}
+	next, err := reusableSamples(report, round)
+	if err != nil || next.Collected != 1 || !next.Samples[0].Reused || next.Samples[2].Reused {
+		t.Fatal("wrong retry", err)
+	}
+	ch := next.Samples[1].Replacement
+	if ch == nil || ch.Prompt == "" || ch.ExpectedCount == 300 || ch.ExpectedCount == 320 {
+		t.Fatal("invalid replacement")
+	}
+}
+
+func TestFingerprintRecheckQueue(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []string{"running", "cancelling"} {
+		s := testStore(t)
+		server := &Server{store: s, source: browserSource{}, engine: &Engine{store: s}}
+		body := `{"account_ids":[1,2],"settings":{"models":{"openai":"fixture"},"concurrency":2,"timeout_seconds":10,"fingerprint":{"count":3,"rounds":1,"parallel":3,"recheck":true}}}`
+		req := httptest.NewRequest("POST", "/api/runs", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		server.createRun(rec, req)
+		var run Run
+		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &run) != nil || run.Total != 2 || len(run.Challenges) != 3 {
+			t.Fatal("unexpected first round", rec.Body.String())
+		}
+		if _, err := s.db.ExecContext(ctx, "UPDATE runs SET status=? WHERE id=?", status, run.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(ctx, "UPDATE results SET status='running' WHERE account_id=1"); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := s.results(ctx, run.ID, false)
+		if err != nil || len(rows) != 2 {
+			t.Fatal(err)
+		}
+		first := rows[0]
+		first.Status = "completed"
+		first.Fingerprint = &FingerprintResult{Verdict: "mismatch", Leader: "other"}
+		next, err := s.queueRechecks(ctx, first)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 2
+		if status == "cancelling" {
+			want = 0
+		}
+		if len(next) != want {
+			t.Fatalf("%s queued %d", status, len(next))
+		}
+		for i, r := range next {
+			if r.Question != i+1 || r.AccountID != first.AccountID || r.ID == 0 {
+				t.Fatal(r)
+			}
+		}
+		rows, err = s.results(ctx, run.ID, false)
+		if err != nil || len(rows) != 2+want || rows[0].Fingerprint.Leader != "other" || rows[0].Status != "completed" {
+			t.Fatal(err)
+		}
+		if _, err = s.queueRechecks(ctx, first); err == nil {
+			t.Fatal("first round saved twice")
+		}
+	}
+}
+
 func TestFingerprintPreparationFailureRetainsRetryableRounds(t *testing.T) {
 	ctx := context.Background()
 	s := testStore(t)

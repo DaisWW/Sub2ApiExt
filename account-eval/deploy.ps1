@@ -67,10 +67,32 @@ function Get-EvalPublicUrl {
     return $uri.AbsoluteUri
 }
 
+function Get-DubiasUpdate {
+    param([string]$ModuleFile)
+    $pinned = (Select-String -LiteralPath $ModuleFile -Pattern '^\s*github\.com/Ikaleio/dubias/sdk/go (v\d+\.\d+\.\d+)$').Matches[0].Groups[1].Value
+    foreach ($proxy in 'https://goproxy.cn', 'https://proxy.golang.org') {
+        try {
+            $info = Invoke-RestMethod -Uri "$proxy/github.com/!ikaleio/dubias/sdk/go/@latest" -TimeoutSec 8 -ErrorAction Stop
+            $latest = [string]$info.Version
+            if ($latest -cnotmatch '^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\z') { continue }
+            if ([version]$latest.Substring(1) -gt [version]$pinned.Substring(1)) {
+                Write-Host "Trying Dubias SDK $pinned -> $latest"
+                return $latest
+            }
+            Write-Host "Dubias SDK $pinned"
+            return
+        } catch { continue }
+    }
+    Write-Warning "无法查询 Dubias SDK 正式版本，使用仓库锁定的 $pinned。"
+}
+
 $existing = Read-ExtensionEnvFile -Path (Join-Path $runtimeRoot '.env')
 $publicUrl = Get-EvalPublicUrl -Existing $existing
+$sdkUpdate = Get-DubiasUpdate -ModuleFile (Join-Path $PSScriptRoot 'go.mod')
+$buildArguments = @()
+if ($sdkUpdate) { $buildArguments = @('--build-arg', "DUBIAS_VERSION=$sdkUpdate") }
 Build-ExtensionImage -Context $PSScriptRoot -Dockerfile (Join-Path $PSScriptRoot 'Dockerfile') `
-    -Image 'sub2api-ext-account-eval:local' -Containers @('sub2api-account-eval')
+    -Image 'sub2api-ext-account-eval:local' -Containers @('sub2api-account-eval') -OptionalBuildArguments $buildArguments
 
 New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'compose.runtime.yml') -Destination (Join-Path $runtimeRoot 'docker-compose.yml') -Force

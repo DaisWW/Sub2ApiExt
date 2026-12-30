@@ -309,6 +309,9 @@ func (e *Evaluator) upstreamClient(ctx context.Context, target, proxyRaw string)
 func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Settings, q Question) Result {
 	r := Result{Status: "failed", FailureStage: "构造请求"}
 	start := time.Now()
+	if q.tokenizer && (a.Platform == "anthropic" || a.Platform == "claude") {
+		s.MaxTokens = 16
+	}
 	req, model, protocol, err := buildRequest(ctx, a, s, q.Prompt)
 	r.Model = model
 	if err != nil {
@@ -350,7 +353,7 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 		r.DurationMS = time.Since(start).Milliseconds()
 		return r
 	}
-	readUpstreamAnswer(resp, protocol, &r)
+	readUpstreamAnswer(resp, protocol, &r, q.numberLimit)
 	if r.Status == "completed" {
 		r.FailureStage = ""
 	} else {

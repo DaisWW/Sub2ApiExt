@@ -242,6 +242,9 @@ input[type="checkbox"] { accent-color: var(--mint); }
 .eval-mode input, .fp-check input { width: 15px; min-height: 15px; height: 15px; margin: 0; padding: 0; accent-color: var(--mint); }
 .fingerprint-result { padding: 12px 16px; min-width: 0; overflow-wrap: anywhere; }
 .fp-prediction { font-size: 16px; }
+.fp-match, .fp-review { margin: 0 0 8px; padding: 8px 10px; border-radius: 6px; font-size: 13px; line-height: 1.6; }
+.fp-match { background: var(--mint-quiet); color: var(--mint); }
+.fp-review { background: var(--amber-quiet); color: var(--amber); }
 .fp-model-check { font-size: 13px; color: var(--soft); }
 .fp-ranks { padding-left: 22px; font-size: 13px; }
 .fp-ranks li { padding: 4px; border-bottom: 1px solid var(--line); }

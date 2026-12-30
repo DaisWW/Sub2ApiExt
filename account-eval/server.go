@@ -58,7 +58,9 @@ func (s *Server) handler() http.Handler {
 	api.HandleFunc("PUT /api/records", s.recordSettings)
 	api.HandleFunc("POST /api/records/search", s.recordSearch)
 	api.HandleFunc("GET /api/fingerprint/environment", func(w http.ResponseWriter, r *http.Request) {
-		jsonReply(w, http.StatusOK, s.engine.fingerprints.status())
+		env := s.engine.fingerprints.status()
+		env.SDK = fingerprintSDK
+		jsonReply(w, http.StatusOK, env)
 	})
 	api.HandleFunc("GET /api/catalog", func(w http.ResponseWriter, r *http.Request) {
 		a, g, err := s.source.catalog(r.Context())
@@ -300,7 +302,11 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	run.Challenges = challenges
 	cells := []Result{}
 	for _, a := range accounts {
-		for q := range suite.Questions {
+		rounds := len(suite.Questions)
+		if f := run.Settings.Fingerprint; f != nil {
+			rounds = f.Rounds
+		}
+		for q := 0; q < rounds; q++ {
 			cells = append(cells, Result{AccountID: a.ID, Question: q})
 		}
 	}
@@ -398,7 +404,11 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !fullRound {
-				cell.Fingerprint = reusableSamples(c.Fingerprint, old.Challenges[c.Question])
+				cell.Fingerprint, err = reusableSamples(c.Fingerprint, old.Challenges[c.Question])
+				if err != nil {
+					bad(w, 500, "无法生成替换挑战")
+					return
+				}
 			}
 		}
 		cells = append(cells, cell)
@@ -407,6 +417,10 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 	if len(cells) == 0 {
 		bad(w, 400, "没有需要重试的项目")
 		return
+	}
+	if f := old.Settings.Fingerprint; f != nil {
+		// Retry only the chosen samples; new paid probes need a new run.
+		f.Tokenizer, f.Recheck = false, false
 	}
 	old.ParentID = old.ID
 	old.ID = newID()

@@ -12,6 +12,7 @@ $script:imageTags = @{}
 $script:dockerCalls = [Collections.Generic.List[object]]::new()
 $script:failTag = $false
 $script:failBuild = $false
+$script:failCandidate = $false
 function Test-ExtensionContainerExists { param($Name); return $script:containerImages.ContainsKey($Name) }
 function Get-ExtensionContainerInspect { param($Name); return @{ Image = $script:containerImages[$Name] } }
 function Invoke-ExtensionDocker {
@@ -34,6 +35,7 @@ function Invoke-ExtensionDocker {
         return
     }
     Assert-ExtensionImageTest ($Arguments[0] -eq 'build') 'Unexpected Docker command.'
+    if ($script:failCandidate -and $Arguments -contains '--build-arg') { throw 'Candidate failed.' }
     if ($script:failBuild) { throw 'Simulated build failure.' }
 }
 
@@ -42,6 +44,16 @@ $script:imageTags[$oldId] = @('sub2api-ext-rate-sync:manual-rollback')
 $buildParameters = @{ Context = '.'; Dockerfile = 'Dockerfile'; Image = 'sub2api-ext-rate-sync:local'; Containers = @('sub2api-rate-sync', 'sub2api-rate-sync-account') }
 Build-ExtensionImage @buildParameters
 Assert-ExtensionImageTest ($script:dockerCalls.Count -eq 1) 'First installation must build without a rollback tag.'
+$script:dockerCalls.Clear()
+$upgrade = @('--build-arg', 'DUBIAS_VERSION=v0.99.0')
+Build-ExtensionImage @buildParameters -OptionalBuildArguments $upgrade
+Assert-ExtensionImageTest ($script:dockerCalls.Count -eq 1) 'Successful upgrade must not rebuild the pinned version.'
+Assert-ExtensionImageTest (($script:dockerCalls[0][-3..-1] -join ' ') -eq '--build-arg DUBIAS_VERSION=v0.99.0 .') 'Build arguments must precede context.'
+$script:failCandidate = $true
+$script:dockerCalls.Clear()
+Build-ExtensionImage @buildParameters -OptionalBuildArguments $upgrade
+Assert-ExtensionImageTest ($script:dockerCalls.Count -eq 2 -and $script:dockerCalls[0] -contains '--build-arg' -and $script:dockerCalls[1] -notcontains '--build-arg') 'Failed upgrade must rebuild once with the pinned version.'
+$script:failCandidate = $false
 
 $script:containerImages = @{ 'sub2api-rate-sync' = $oldId; 'sub2api-rate-sync-account' = $oldId }
 $script:dockerCalls.Clear()
@@ -60,12 +72,12 @@ $script:imageTags[$oldId] = @($expiredTag)
 $script:failTag = $true
 $script:dockerCalls.Clear()
 $failed = $false
-try { Build-ExtensionImage @buildParameters } catch { $failed = $true }
+try { Build-ExtensionImage @buildParameters -OptionalBuildArguments $upgrade } catch { $failed = $true }
 Assert-ExtensionImageTest ($failed -and @($script:dockerCalls | Where-Object { $_[0] -eq 'build' -or $_[1] -eq 'rm' }).Count -eq 0 -and $script:imageTags[$oldId] -contains $expiredTag) 'A rollback tag failure must preserve the previous tag and prevent overwriting the local image.'
 $script:failTag = $false
 $script:failBuild = $true
 $script:imageTags[$oldId] = @()
 $failed = $false
-try { Build-ExtensionImage @buildParameters } catch { $failed = $true }
+try { Build-ExtensionImage @buildParameters -OptionalBuildArguments $upgrade } catch { $failed = $true }
 Assert-ExtensionImageTest ($failed -and $script:imageTags[$oldId].Count -eq 1) 'A failed build must retain the saved rollback image.'
 Write-Host 'PASS: deployed image preservation, retention refresh, tag deduplication and tag/build failures.'

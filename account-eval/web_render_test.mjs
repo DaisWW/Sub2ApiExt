@@ -5,6 +5,19 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 
+test('fingerprint review counts repeated high-confidence mismatches only for the same account, model and library', () => {
+  const context = vm.createContext({});
+  vm.runInContext(source.slice(source.indexOf('function fingerprintReview('), source.indexOf('function renderFingerprint(')), context);
+  const first = { account_id: 1, model: 'expected', status: 'completed', fingerprint: { build: 'today', sdk: 'v1', verdict: 'low', leader: 'other' } };
+  const second = { ...first, fingerprint: { ...first.fingerprint, verdict: 'mismatch' } };
+  const rows = [first, second, { ...second, model: 'different' }, { ...second, account_id: 2 },
+    { ...second, fingerprint: { ...second.fingerprint, build: 'old' } }, { ...second, status: 'interrupted' }];
+  assert.doesNotMatch(context.fingerprintReview(rows, first).text, /重点复核/);
+  assert.match(context.fingerprintReview([...rows, { ...second }], first).text, /3 轮中有 2 轮.*other/);
+  const matches = { ...first, fingerprint: { ...first.fingerprint, verdict: 'match' } };
+  assert.ok(context.fingerprintReview([first, matches, { ...matches }], first).match);
+});
+
 test('HTML preview is loaded after its result card is attached', async () => {
   class Node {
     constructor(tag, text = '') {
