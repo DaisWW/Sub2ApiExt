@@ -252,51 +252,12 @@ func (s *Store) result(ctx context.Context, id int64) (Result, error) {
 	return r, err
 }
 
-// Commit the first score and both follow-ups together. Cancellation owns queued rows.
-func (s *Store) queueRechecks(ctx context.Context, r Result) ([]Result, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if err := finishResult(ctx, tx, r); err != nil {
-		return nil, err
-	}
-	var next []Result
-	for q := 1; q <= 2; q++ {
-		row, err := tx.ExecContext(ctx, `INSERT INTO results(run_id,account_id,question,status)
-			SELECT id,?,?,'queued' FROM runs WHERE id=? AND status='running'`, r.AccountID, q, r.RunID)
-		if err != nil {
-			return nil, err
-		}
-		n, err := row.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			break
-		}
-		id, err := row.LastInsertId()
-		if err != nil {
-			return nil, err
-		}
-		next = append(next, Result{ID: id, AccountID: r.AccountID, Question: q})
-	}
-	return next, tx.Commit()
-}
-
 func (s *Store) finish(ctx context.Context, r Result) error {
-	return finishResult(ctx, s.db, r)
-}
-
-func finishResult(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, r Result) error {
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	res, err := db.ExecContext(ctx, `UPDATE results SET status=?,data=? WHERE id=? AND status='running'`, r.Status, string(b), r.ID)
+	res, err := s.db.ExecContext(ctx, `UPDATE results SET status=?,data=? WHERE id=? AND status='running'`, r.Status, string(b), r.ID)
 	if err != nil {
 		return err
 	}

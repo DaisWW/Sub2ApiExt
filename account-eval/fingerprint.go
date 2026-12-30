@@ -20,7 +20,7 @@ type FingerprintOptions struct {
 	Rounds      int    `json:"rounds"`
 	Parallel    int    `json:"parallel"`
 	Strict      bool   `json:"strict"`
-	Recheck     bool   `json:"recheck,omitempty"`
+	Recheck     bool   `json:"recheck,omitempty"` // Legacy clients and saved runs only.
 	Tokenizer   bool   `json:"tokenizer,omitempty"`
 	NoStream    bool   `json:"no_stream"`
 	ServiceTier string `json:"service_tier,omitempty"`
@@ -33,9 +33,6 @@ func (f FingerprintOptions) validate() error {
 	if f.Strict && f.Count != 3 {
 		return fmt.Errorf("严格模式需要每轮 3 个样本")
 	}
-	if f.Recheck && (f.Count != 3 || f.Rounds != 1) {
-		return fmt.Errorf("存疑复查需要 1 轮、每轮 3 个样本")
-	}
 	switch f.ServiceTier {
 	case "", "default", "flex", "fast", "ultrafast":
 		return nil
@@ -46,11 +43,7 @@ func (f FingerprintOptions) validate() error {
 
 func (f FingerprintOptions) plan() (Suite, [][]FingerprintChallenge, error) {
 	suite := Suite{Name: "指纹识别"}
-	n := f.Rounds
-	if f.Recheck {
-		n = 3
-	}
-	rounds := make([][]FingerprintChallenge, n)
+	rounds := make([][]FingerprintChallenge, f.Rounds)
 	for i := range rounds {
 		challenges, err := lmfpd.GenerateChallenges(f.Count)
 		if err != nil {

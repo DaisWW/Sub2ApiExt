@@ -235,6 +235,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var suite Suite
 	var challenges [][]FingerprintChallenge
 	if f := req.Settings.Fingerprint; f != nil {
+		f.Recheck = false
 		if req.SuiteID != "" {
 			bad(w, 400, "指纹识别使用自动生成的挑战，请清除题组")
 			return
@@ -302,11 +303,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	run.Challenges = challenges
 	cells := []Result{}
 	for _, a := range accounts {
-		rounds := len(suite.Questions)
-		if f := run.Settings.Fingerprint; f != nil {
-			rounds = f.Rounds
-		}
-		for q := 0; q < rounds; q++ {
+		for q := range suite.Questions {
 			cells = append(cells, Result{AccountID: a.ID, Question: q})
 		}
 	}

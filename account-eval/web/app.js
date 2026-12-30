@@ -142,7 +142,7 @@ function renderReasoning() {
   if (select.value === 'max') $('#reasoning-hint').textContent += ' max 推理可能超过 10 分钟，建议在高级参数中将单题超时设为至少 1200 秒。';
 }
 function fingerprintOptions() {
-  return { count: Number($('#fp-count').value), rounds: Number($('#fp-rounds').value), parallel: Number($('#fp-parallel').value), recheck: $('#fp-recheck').checked, tokenizer: $('#fp-tokenizer').checked, strict: $('#fp-strict').checked, no_stream: $('#fp-stream').value === 'json', service_tier: $('#fp-tier').value };
+  return { count: Number($('#fp-count').value), rounds: Number($('#fp-rounds').value), parallel: Number($('#fp-parallel').value), tokenizer: $('#fp-tokenizer').checked, strict: $('#fp-strict').checked, no_stream: $('#fp-stream').value === 'json', service_tier: $('#fp-tier').value };
 }
 function syncFingerprintOptions() {
   const count = Number($('#fp-count').value);
@@ -150,9 +150,6 @@ function syncFingerprintOptions() {
   if (Number($('#fp-parallel').value) > count) $('#fp-parallel').value = count;
   $('#fp-strict').disabled = count !== 3;
   if (count !== 3) $('#fp-strict').checked = false;
-  const recheck = $('#fp-recheck');
-  recheck.disabled = count !== 3 || Number($('#fp-rounds').value) !== 1;
-  if (recheck.disabled) recheck.checked = false;
   const accounts = selectedAccounts();
   const codex = accounts.some((a) => a.platform === 'openai' && ['oauth', 'setup-token'].includes(accountType(a.type)));
   $('#fp-stream').options[1].disabled = codex;
@@ -176,7 +173,7 @@ function estimate() {
   if (fp) {
     syncFingerprintOptions();
     const f = fingerprintOptions(), valid = Number.isInteger(f.rounds) && f.rounds >= 1 && f.rounds <= 20;
-    const initial = accounts * f.rounds * f.count, extra = accounts * ((f.recheck ? 6 : 0) + (f.tokenizer ? 22 : 0));
+    const initial = accounts * f.rounds * f.count, extra = f.tokenizer ? accounts * 22 : 0;
     $('#run-estimate').textContent = valid ? `${accounts} 个账户 × ${f.rounds} 轮 × ${f.count} 个样本 = ${initial} 次请求${extra ? '，含选配最多 ' + (initial + extra) + ' 次' : ''}` : '轮数需为 1–20 的整数';
     button.disabled = state.busy || !accounts || !valid;
   } else {
@@ -521,7 +518,7 @@ document.querySelectorAll('[name="eval-mode"]').forEach((input) => { input.oncha
   estimate();
   if ($('#fp-mode').checked) await refreshFingerprintEnvironment();
 }); });
-for (const id of ['fp-count', 'fp-rounds', 'fp-parallel', 'fp-strict', 'fp-recheck', 'fp-tokenizer']) $(`#${id}`).oninput = estimate;
+for (const id of ['fp-count', 'fp-rounds', 'fp-parallel', 'fp-strict', 'fp-tokenizer']) $(`#${id}`).oninput = estimate;
 $('#start-run').onclick = guard(async () => {
   if (state.busy || $('#start-run').disabled) return;
   state.busy = true; estimate();

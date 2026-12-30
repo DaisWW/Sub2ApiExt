@@ -115,55 +115,32 @@ func TestFingerprintReplaceAbnormalOnly(t *testing.T) {
 	}
 }
 
-func TestFingerprintRecheckQueue(t *testing.T) {
-	ctx := context.Background()
-	for _, status := range []string{"running", "cancelling"} {
-		s := testStore(t)
-		server := &Server{store: s, source: browserSource{}, engine: &Engine{store: s}}
-		body := `{"account_ids":[1,2],"settings":{"models":{"openai":"fixture"},"concurrency":2,"timeout_seconds":10,"fingerprint":{"count":3,"rounds":1,"parallel":3,"recheck":true}}}`
+func TestFingerprintOnlyQueuesRequestedRounds(t *testing.T) {
+	s := testStore(t)
+	server := &Server{store: s, source: browserSource{}, engine: &Engine{store: s}}
+	for _, tc := range []struct {
+		options string
+		rounds  int
+	}{
+		{`"rounds":1`, 1},
+		{`"rounds":1,"recheck":true`, 1},
+		{`"rounds":2,"strict":true,"tokenizer":true`, 2},
+	} {
+		body := `{"account_ids":[1,2],"settings":{"models":{"openai":"fixture"},"concurrency":2,"timeout_seconds":10,"fingerprint":{"count":3,"parallel":3,` + tc.options + `}}}`
 		req := httptest.NewRequest("POST", "/api/runs", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		server.createRun(rec, req)
 		var run Run
-		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &run) != nil || run.Total != 2 || len(run.Challenges) != 3 {
-			t.Fatal("unexpected first round", rec.Body.String())
+		if rec.Code != 201 || json.Unmarshal(rec.Body.Bytes(), &run) != nil {
+			t.Fatal("create run", rec.Body.String())
 		}
-		if _, err := s.db.ExecContext(ctx, "UPDATE runs SET status=? WHERE id=?", status, run.ID); err != nil {
-			t.Fatal(err)
+		if run.Settings.Fingerprint.Recheck || len(run.Challenges) != tc.rounds || len(run.Suite.Questions) != tc.rounds {
+			t.Fatalf("unexpected plan for %s", tc.options)
 		}
-		if _, err := s.db.ExecContext(ctx, "UPDATE results SET status='running' WHERE account_id=1"); err != nil {
-			t.Fatal(err)
-		}
-		rows, err := s.results(ctx, run.ID, false)
-		if err != nil || len(rows) != 2 {
-			t.Fatal(err)
-		}
-		first := rows[0]
-		first.Status = "completed"
-		first.Fingerprint = &FingerprintResult{Verdict: "mismatch", Leader: "other"}
-		next, err := s.queueRechecks(ctx, first)
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := 2
-		if status == "cancelling" {
-			want = 0
-		}
-		if len(next) != want {
-			t.Fatalf("%s queued %d", status, len(next))
-		}
-		for i, r := range next {
-			if r.Question != i+1 || r.AccountID != first.AccountID || r.ID == 0 {
-				t.Fatal(r)
-			}
-		}
-		rows, err = s.results(ctx, run.ID, false)
-		if err != nil || len(rows) != 2+want || rows[0].Fingerprint.Leader != "other" || rows[0].Status != "completed" {
-			t.Fatal(err)
-		}
-		if _, err = s.queueRechecks(ctx, first); err == nil {
-			t.Fatal("first round saved twice")
+		rows, err := s.results(req.Context(), run.ID, false)
+		if err != nil || len(rows) != 2*tc.rounds || run.Total != len(rows) {
+			t.Fatalf("%s: queued %d, total %d, err %v", tc.options, len(rows), run.Total, err)
 		}
 	}
 }

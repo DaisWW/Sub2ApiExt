@@ -5,6 +5,30 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 
+test('fingerprint defaults to three parallel requests and only adds optional tokenizer probes', () => {
+  const html = readFileSync(new URL('./web/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html + source, /fp-recheck/);
+  const fields = { '#fp-mode': { checked: true }, '#fp-tier': { options: [], selectedOptions: [] }, '#fp-stream': { options: [{}, {}] } };
+  for (const id of ['fp-strict', 'fp-tokenizer']) {
+    const input = html.match(new RegExp(`<input id="${id}"[^>]*>`))[0];
+    fields['#' + id] = { checked: /\bchecked\b/.test(input) };
+  }
+  fields['#fp-count'] = { value: html.match(/id="fp-count">.*?value="(\d)" selected/)[1] };
+  fields['#fp-rounds'] = { value: html.match(/id="fp-rounds"[^>]+value="(\d+)"/)[1] };
+  fields['#fp-parallel'] = { value: html.match(/id="fp-parallel">.*?selected>(\d)/)[1], options: [] };
+  const $ = (id) => fields[id] ??= {};
+  const context = vm.createContext({ $, selectedAccounts: () => [], state: { selected: new Set([1]) } });
+  vm.runInContext(source.slice(source.indexOf('function fingerprintOptions('), source.indexOf('function isActiveRun(')), context);
+  context.estimate();
+  const options = context.fingerprintOptions();
+  assert.deepEqual([options.count, options.parallel, options.rounds, options.strict, options.tokenizer], [3, 3, 1, false, false]);
+  assert.ok(!('recheck' in options));
+  assert.match($('#run-estimate').textContent, /= 3 次请求$/);
+  $('#fp-tokenizer').checked = true;
+  context.estimate();
+  assert.match($('#run-estimate').textContent, /最多 25 次$/);
+});
+
 test('fingerprint review counts repeated high-confidence mismatches only for the same account, model and library', () => {
   const context = vm.createContext({});
   vm.runInContext(source.slice(source.indexOf('function fingerprintReview('), source.indexOf('function renderFingerprint(')), context);
