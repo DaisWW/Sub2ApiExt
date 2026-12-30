@@ -31,7 +31,6 @@ function tab(name) {
   state.tab = name; document.querySelectorAll('.tab').forEach((n) => n.classList.toggle('active', n.id === name)); document.querySelectorAll('[data-tab]').forEach((n) => n.classList.toggle('active', n.dataset.tab === name));
   $('#run-detail').hidden = true;
   if (name === 'compose' || name === 'history') {
-    $(`#${name === 'compose' ? 'live' : 'history'}-detail`).append($('#run-detail'));
     const id = state.selectedRuns[name];
     return (id ? selectRun(id, name).then(refreshRuns) : refreshRuns()).catch((e) => notice(e.message, true));
   }
@@ -277,7 +276,13 @@ async function selectRun(id, view = state.tab) {
   const detail = await api(`runs/${id}`);
   if (state.tab !== view || state.selectedRuns[view] !== id) return;
   state.cache.clear(); state.resultLimit = 24; state.detail = detail; state.detailView = view;
-  $(`#${view === 'compose' ? 'live' : 'history'}-detail`).append($('#run-detail'));
+  const host = $(`#${view === 'compose' ? 'live' : 'history'}-detail`), panel = $('#run-detail');
+  if (panel.parentElement !== host) {
+    // Moving a loaded iframe restarts its scripts while the panel is hidden.
+    $('#results').replaceChildren();
+    $('#results').dataset.revision = '';
+    host.append(panel);
+  }
   $('#compare-label').textContent = detail.run.settings.fingerprint ? '按轮次对比' : '按题目对比';
   $('#question-filter').replaceChildren();
   $('#result-filter').value = '';
@@ -342,6 +347,18 @@ function fitPreview() {
   window.addEventListener('resize', fit);
 }
 const previewHead = previewPolicy + `<script>window.addEventListener('load', () => requestAnimationFrame(${fitPreview}))</script>`;
+function showPreview(content, title, html) {
+  const frame = el('iframe', { sandbox: 'allow-scripts', title, referrerpolicy: 'no-referrer' });
+  content.append(frame);
+  // Scripts can read a zero-sized viewport until the first layout.
+  const observer = new ResizeObserver(([{ contentRect }]) => {
+    if (!frame.isConnected) return observer.disconnect();
+    if (!contentRect.width || !contentRect.height) return;
+    observer.disconnect();
+    frame.srcdoc = previewHead + html;
+  });
+  observer.observe(frame);
+}
 function download(name, content, type = 'text/plain;charset=utf-8') { const url = URL.createObjectURL(new Blob([content], { type })); const a = el('a', { href: url, download: name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
 function fingerprintReview(rows, result) {
   const verdict = result.fingerprint?.verdict;
@@ -440,7 +457,7 @@ async function renderResults() {
     const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, outputUsage(result))); head.append(metrics); card.append(head);
     if (result.error) card.append(el('div', { class: 'error-text' }, [result.failure_stage, result.error].filter(Boolean).join(' · ')));
     const content = el('div'); let preview = !!result.html;
-    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); content.append(frame); frame.srcdoc = previewHead + result.html; } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); card.append(content);
+    const showContent = () => { content.replaceChildren(); if (preview && result.html) { showPreview(content, `${account?.name || result.account_id} 的 HTML 结果`, result.html); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); card.append(content);
     const actions = el('div', { class: 'card-actions' });
     if (result.html) { const toggle = el('button', {}, '预览 / 原文'); toggle.onclick = () => { preview = !preview; showContent(); }; const html = el('button', {}, '下载 HTML'); html.onclick = () => download(`${account?.name}-${question.name}.html`, result.html, 'text/html;charset=utf-8'); actions.append(toggle, html); }
     if (result.answer) { const raw = el('button', {}, '下载原文'); raw.onclick = () => download(`${account?.name}-${question.name}.txt`, result.answer); actions.append(raw); }

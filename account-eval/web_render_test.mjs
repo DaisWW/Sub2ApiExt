@@ -68,8 +68,14 @@ test('HTML preview is loaded after its result card is attached', async () => {
     detail: { run, results: [summary] }, detailView: 'compose', tab: 'compose',
     selectedRuns: { compose: run.id }, resultLimit: 24, cache: new Map(),
   };
+  const observers = new Map();
   const context = vm.createContext({
     state, $, labels: { completed: '完成' }, reasoningLabels: { max: '最高' },
+    ResizeObserver: class {
+      constructor(callback) { this.notify = callback; }
+      observe(target) { this.target = target; observers.set(target, this); }
+      disconnect() { observers.delete(this.target); }
+    },
     platformTone: () => 'other',
     api: async () => result, guard: (fn) => fn, download: () => {},
     el: (tag, attrs = {}, text = '') => {
@@ -87,6 +93,12 @@ test('HTML preview is loaded after its result card is attached', async () => {
   const find = (node, predicate) => node.children.find(predicate) || node.children.map((child) => find(child, predicate)).find(Boolean);
   const firstFrame = find($('#results'), (node) => node.tagName === 'IFRAME');
   assert.ok(firstFrame);
+  assert.equal(firstFrame.srcdoc, undefined);
+  const observer = observers.get(firstFrame);
+  observer.notify([{ target: firstFrame, contentRect: { width: 0, height: 0 } }]);
+  assert.equal(firstFrame.srcdoc, undefined);
+  observer.notify([{ target: firstFrame, contentRect: { width: 600, height: 349 } }]);
+  assert.equal(observers.size, 0);
   assert.equal(firstFrame.connectedWhenLoaded, true);
   assert.equal(firstFrame.attributes.sandbox, 'allow-scripts');
   assert.equal(firstFrame.attributes.referrerpolicy, 'no-referrer');
@@ -100,6 +112,8 @@ test('HTML preview is loaded after its result card is attached', async () => {
   toggle.onclick();
   const refreshedFrame = find($('#results'), (node) => node.tagName === 'IFRAME');
   assert.ok(refreshedFrame);
+  assert.equal(refreshedFrame.srcdoc, undefined);
+  observers.get(refreshedFrame).notify([{ target: refreshedFrame, contentRect: { width: 600, height: 349 } }]);
   assert.equal(refreshedFrame.connectedWhenLoaded, true);
   assert.equal(refreshedFrame.srcdoc, firstFrame.srcdoc);
 });
