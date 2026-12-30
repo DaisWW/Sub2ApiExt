@@ -70,8 +70,7 @@ test('HTML preview is loaded after its result card is attached', async () => {
   };
   const context = vm.createContext({
     state, $, labels: { completed: '完成' }, reasoningLabels: { max: '最高' },
-    previewPolicy: '<meta content="sandbox-preview-policy">',
-    platformTone: () => 'other', outputUsage: () => '输出 1 tokens',
+    platformTone: () => 'other',
     api: async () => result, guard: (fn) => fn, download: () => {},
     el: (tag, attrs = {}, text = '') => {
       const node = new Node(tag, text);
@@ -79,7 +78,7 @@ test('HTML preview is loaded after its result card is attached', async () => {
       return node;
     },
   });
-  const start = source.indexOf('function outputUsage(');
+  const start = source.indexOf('const previewPolicy =');
   const end = source.indexOf('function fillCatalogFilters(');
   assert.ok(start >= 0 && end > start);
   vm.runInContext(source.slice(start, end), context);
@@ -89,11 +88,63 @@ test('HTML preview is loaded after its result card is attached', async () => {
   const firstFrame = find($('#results'), (node) => node.tagName === 'IFRAME');
   assert.ok(firstFrame);
   assert.equal(firstFrame.connectedWhenLoaded, true);
+  assert.equal(firstFrame.attributes.sandbox, 'allow-scripts');
+  assert.equal(firstFrame.attributes.referrerpolicy, 'no-referrer');
+  assert.ok(firstFrame.srcdoc.startsWith('<meta http-equiv="Content-Security-Policy"'));
+  assert.ok(firstFrame.srcdoc.endsWith(result.html));
+  assert.match(firstFrame.srcdoc, /<script>.*?load/);
 
   const toggle = find($('#results'), (node) => node.tagName === 'BUTTON');
   toggle.onclick();
+  assert.equal(find($('#results'), (node) => node.tagName === 'PRE').textContent, result.answer);
   toggle.onclick();
   const refreshedFrame = find($('#results'), (node) => node.tagName === 'IFRAME');
   assert.ok(refreshedFrame);
   assert.equal(refreshedFrame.connectedWhenLoaded, true);
+  assert.equal(refreshedFrame.srcdoc, firstFrame.srcdoc);
+});
+
+test('sandbox fits changing artwork and controls without shrinking ordinary pages', () => {
+  const prefix = source.slice(source.indexOf('const previewPolicy ='), source.indexOf('function download('));
+  const head = vm.runInNewContext(prefix + 'previewHead');
+  const style = {}, events = {}, root = { scrollWidth: 1000, scrollHeight: 600 };
+  const observed = new Set();
+  const artwork = [], scene = { getBoundingClientRect: () => bounds };
+  const icon = { getBoundingClientRect: () => ({ left: -9999, top: 0, right: -9983, bottom: 16, width: 16, height: 16 }) };
+  let bounds = { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600 };
+  const frame = {
+    innerWidth: 500, innerHeight: 350,
+    document: { documentElement: root, createElement: () => style, head: { append() {} }, querySelectorAll: () => artwork },
+    addEventListener: (type, handler) => { events[type] = handler; },
+    requestAnimationFrame: (handler) => { events.paint = handler; },
+    ResizeObserver: class {
+      constructor(handler) { events.layout = handler; }
+      observe(element) { observed.add(element); }
+    },
+  };
+  frame.window = frame;
+  vm.runInNewContext(head.match(/<script>([\s\S]*?)<\/script>/)[1], frame);
+  events.load();
+  artwork.push(scene, icon);
+  events.paint();
+  events.layout();
+  assert.match(style.textContent, /translate\(0px, 25px\) scale\(0\.5\)/);
+  assert.ok(observed.has(scene));
+  root.scrollHeight = 875;
+  events.layout();
+  assert.match(style.textContent, /translate\(50px, 0px\) scale\(0\.4\)/);
+  root.scrollWidth = 750;
+  root.scrollHeight = 475;
+  bounds = { left: -250, top: -125, right: 750, bottom: 475, width: 1000, height: 600 };
+  events.resize();
+  assert.match(style.textContent, /translate\(125px, 87\.5px\) scale\(0\.5\)/);
+  frame.innerWidth = 1200;
+  frame.innerHeight = 800;
+  bounds = { left: 100, top: 100, right: 1100, bottom: 700, width: 1000, height: 600 };
+  events.resize();
+  assert.equal(style.textContent, '');
+  root.scrollHeight = 3500;
+  bounds = { left: 0, top: 790, right: 20, bottom: 810, width: 20, height: 20 };
+  events.layout();
+  assert.equal(style.textContent, '');
 });

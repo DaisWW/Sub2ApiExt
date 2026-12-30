@@ -309,6 +309,39 @@ async function renderDetail() {
   await renderResults();
 }
 const previewPolicy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; form-action \'none\'; base-uri \'none\'">';
+function fitPreview() {
+  const artwork = document.querySelectorAll('svg:not(svg svg), canvas, img');
+  if (!artwork.length) return;
+  const root = document.documentElement;
+  const style = document.createElement('style');
+  document.head.append(style);
+  function fit() {
+    style.textContent = '';
+    // Centered artwork can extend past the top and left, outside the scrollable area.
+    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
+    for (const node of artwork) {
+      const box = node.getBoundingClientRect();
+      if (!box.width || !box.height || box.right <= 0 || box.bottom <= 0 || box.top >= innerHeight || box.left >= innerWidth) continue;
+      left = Math.min(left, box.left);
+      top = Math.min(top, box.top);
+      right = Math.max(right, box.right);
+      bottom = Math.max(bottom, box.bottom);
+    }
+    if (left === 0 && top === 0 && right === innerWidth && bottom === innerHeight) return;
+    // Keep long documents scrollable when another screen of content follows the artwork.
+    if (root.scrollHeight - bottom >= innerHeight) return;
+    const width = Math.max(right, root.scrollWidth) - left;
+    const height = Math.max(bottom, root.scrollHeight) - top;
+    const scale = Math.min(innerWidth / width, innerHeight / height);
+    const x = (innerWidth - width * scale) / 2 - left * scale;
+    const y = (innerHeight - height * scale) / 2 - top * scale;
+    style.textContent = `html { overflow: hidden; transform-origin: 0 0; transform: translate(${x}px, ${y}px) scale(${scale}) } body { overflow: visible !important }`;
+  }
+  const observer = new ResizeObserver(fit);
+  for (const node of artwork) observer.observe(node);
+  window.addEventListener('resize', fit);
+}
+const previewHead = previewPolicy + `<script>window.addEventListener('load', () => requestAnimationFrame(${fitPreview}))</script>`;
 function download(name, content, type = 'text/plain;charset=utf-8') { const url = URL.createObjectURL(new Blob([content], { type })); const a = el('a', { href: url, download: name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_') }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000); }
 function fingerprintReview(rows, result) {
   const verdict = result.fingerprint?.verdict;
@@ -407,7 +440,7 @@ async function renderResults() {
     const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, outputUsage(result))); head.append(metrics); card.append(head);
     if (result.error) card.append(el('div', { class: 'error-text' }, [result.failure_stage, result.error].filter(Boolean).join(' · ')));
     const content = el('div'); let preview = !!result.html;
-    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); content.append(frame); frame.srcdoc = previewPolicy + result.html; } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); card.append(content);
+    const showContent = () => { content.replaceChildren(); if (preview && result.html) { const frame = el('iframe', { sandbox: 'allow-scripts', title: `${account?.name || result.account_id} 的 HTML 结果`, referrerpolicy: 'no-referrer' }); content.append(frame); frame.srcdoc = previewHead + result.html; } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待前面的批次结束后开始…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); card.append(content);
     const actions = el('div', { class: 'card-actions' });
     if (result.html) { const toggle = el('button', {}, '预览 / 原文'); toggle.onclick = () => { preview = !preview; showContent(); }; const html = el('button', {}, '下载 HTML'); html.onclick = () => download(`${account?.name}-${question.name}.html`, result.html, 'text/html;charset=utf-8'); actions.append(toggle, html); }
     if (result.answer) { const raw = el('button', {}, '下载原文'); raw.onclick = () => download(`${account?.name}-${question.name}.txt`, result.answer); actions.append(raw); }
