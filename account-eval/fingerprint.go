@@ -82,6 +82,7 @@ type fingerprintEnvironment struct {
 // The queue prepares the reference bank once per batch before any account is charged.
 type fingerprintLibrary struct {
 	mu      sync.Mutex
+	loading chan struct{}
 	cache   string
 	sources []string
 	env     fingerprintEnvironment
@@ -90,6 +91,9 @@ type fingerprintLibrary struct {
 func (f *fingerprintLibrary) status() fingerprintEnvironment {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.loading != nil {
+		return fingerprintEnvironment{State: "preparing"}
+	}
 	if f.env.State != "" {
 		return f.env
 	}
@@ -101,14 +105,34 @@ func (f *fingerprintLibrary) status() fingerprintEnvironment {
 
 func (f *fingerprintLibrary) prepare(ctx context.Context) (*lmfpd.Detector, error) {
 	f.mu.Lock()
-	f.env = fingerprintEnvironment{State: "preparing"}
+	// Serialize loads of the shared cache while keeping status and cancellation responsive.
+	for f.loading != nil {
+		done := f.loading
+		f.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+		}
+		f.mu.Lock()
+	}
+	if err := ctx.Err(); err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	f.loading = make(chan struct{})
 	f.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	loadCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	detector, err := lmfpd.Load(ctx, lmfpd.LoadOptions{Cache: f.cache, Sources: f.sources})
+	detector, err := lmfpd.Load(loadCtx, lmfpd.LoadOptions{Cache: f.cache, Sources: f.sources})
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	close(f.loading)
+	f.loading = nil
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		f.env = fingerprintEnvironment{State: "failed"}
 		return nil, fmt.Errorf("指纹参考库准备失败，请检查账户测评服务的网络、代理和数据卷，然后重试")
 	}
@@ -161,6 +185,17 @@ func (cell *Result) recordFingerprintSample(index int, r Result) {
 	if r.Model != "" {
 		cell.Model = r.Model
 	}
+}
+
+func (e *accountWorker) saveFingerprintProgress(cell Result) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := e.store.finish(ctx, cell)
+	if err != nil {
+		// The round may still be draining other samples before it returns.
+		e.fail(err)
+	}
+	return err
 }
 
 func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
@@ -238,9 +273,7 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 			requestFailed = true
 		}
 		cell.DurationMS = time.Since(start).Milliseconds()
-		persistCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-		saveErr = e.store.finish(persistCtx, cell)
-		stop()
+		saveErr = e.saveFingerprintProgress(cell)
 		if saveErr != nil {
 			cancel()
 		}
@@ -286,10 +319,7 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 			// Publish the ranking before the optional usage probes finish.
 			cell.Status = "running"
 			cell.DurationMS = time.Since(start).Milliseconds()
-			persistCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-			err := e.store.finish(persistCtx, cell)
-			stop()
-			if err != nil {
+			if err := e.saveFingerprintProgress(cell); err != nil {
 				return cell, err
 			}
 			e.probeTokenizer(ctx, &cell, s)

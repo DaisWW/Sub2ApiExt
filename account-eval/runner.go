@@ -10,6 +10,8 @@ import (
 	lmfpd "github.com/Ikaleio/dubias/sdk/go"
 )
 
+const maxParallelBatches = 2
+
 type Engine struct {
 	fingerprints fingerprintLibrary
 	store        *Store
@@ -17,8 +19,9 @@ type Engine struct {
 	evaluate     func(context.Context, CredentialAccount, Settings, Question) Result
 	allowPrivate bool
 	mu           sync.Mutex
-	cancel       context.CancelFunc
-	current      string
+	active       map[string]context.CancelFunc
+	failure      error
+	accountSlots chan struct{}
 	wake         chan struct{}
 }
 
@@ -29,83 +32,98 @@ func (e *Engine) notify() {
 	}
 }
 
-func (e *Engine) loop(ctx context.Context) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		var id string
-		err := e.store.db.QueryRowContext(ctx, `SELECT id FROM runs WHERE status='queued' ORDER BY seq LIMIT 1`).Scan(&id)
-		if err != nil && err != sql.ErrNoRows {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		if err == nil {
-			e.mu.Lock()
-			res, claimErr := e.store.db.ExecContext(ctx, `UPDATE runs SET status='running' WHERE id=? AND status='queued'`, id)
-			var n int64
-			if claimErr == nil {
-				n, claimErr = res.RowsAffected()
-			}
-			batchCtx, cancel := context.WithCancel(ctx)
-			if claimErr == nil && n == 1 {
-				e.current = id
-				e.cancel = cancel
-			}
-			e.mu.Unlock()
-			if claimErr != nil {
-				cancel()
-				return claimErr
-			}
-			if n != 1 {
-				cancel()
-				continue
-			}
-			err = e.runBatch(batchCtx, id)
+// Stop all upstream work as soon as persistence fails, before draining workers.
+func (e *Engine) fail(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failure == nil {
+		e.failure = err
+		for _, cancel := range e.active {
 			cancel()
-			e.mu.Lock()
-			e.current = ""
-			e.cancel = nil
-			e.mu.Unlock()
-			if err != nil {
-				return err
+		}
+		e.notify()
+	}
+}
+
+func (e *Engine) loop(ctx context.Context) error {
+	var wg sync.WaitGroup
+	for ctx.Err() == nil {
+		id, batchCtx, err := e.claimBatch(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				e.fail(err)
+			}
+			break
+		}
+		if id == "" {
+			// Both submission paths notify after commit. A single wake drains all free slots.
+			select {
+			case <-ctx.Done():
+			case <-e.wake:
 			}
 			continue
 		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-e.wake:
-		case <-ticker.C:
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := e.runBatch(batchCtx, id); err != nil {
+				e.fail(err)
+			}
+			e.mu.Lock()
+			e.active[id]()
+			delete(e.active, id)
+			e.mu.Unlock()
+			e.notify()
+		}()
 	}
+	wg.Wait()
+	return e.failure
+}
+
+func (e *Engine) claimBatch(ctx context.Context) (string, context.Context, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failure != nil || len(e.active) >= maxParallelBatches {
+		return "", nil, e.failure
+	}
+	var id string
+	err := e.store.db.QueryRowContext(ctx, `UPDATE runs SET status='running'
+		WHERE seq=(SELECT seq FROM runs WHERE status='queued' ORDER BY seq LIMIT 1) RETURNING id`).Scan(&id)
+	if err == sql.ErrNoRows {
+		return "", nil, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if e.active == nil {
+		e.active = make(map[string]context.CancelFunc)
+	}
+	batchCtx, cancel := context.WithCancel(ctx)
+	e.active[id] = cancel
+	return id, batchCtx, nil
 }
 
 func (e *Engine) cancelRun(ctx context.Context, id string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	r, err := e.store.run(ctx, id)
-	if err != nil {
-		return err
-	}
-	if r.Status != "queued" && r.Status != "running" && r.Status != "cancelling" {
-		return fmt.Errorf("任务已结束")
-	}
 	tx, err := e.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	status := "cancelled"
-	if id == e.current {
+	cancel := e.active[id]
+	if cancel != nil {
 		status = "cancelling"
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE runs SET status=? WHERE id=?`, status, id); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE runs SET status=? WHERE id=? AND status IN ('queued','running','cancelling')`, status, id)
+	if err != nil {
 		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return fmt.Errorf("任务已结束")
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE results SET status='cancelled' WHERE run_id=? AND status='queued'`, id); err != nil {
 		return err
@@ -113,8 +131,8 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
-	if id == e.current && e.cancel != nil {
-		e.cancel()
+	if cancel != nil {
+		cancel()
 	}
 	return nil
 }
@@ -167,10 +185,16 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		}
 	}
 	close(work)
+	e.mu.Lock()
+	if e.accountSlots == nil {
+		e.accountSlots = make(chan struct{}, maxAccountConcurrency)
+	}
+	e.mu.Unlock()
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	failures := make(chan error, 1)
 	failed := func(err error) {
+		e.fail(err)
 		select {
 		case failures <- err:
 		default:
@@ -178,7 +202,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		cancel()
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < r.Settings.Concurrency; i++ {
+	for range min(r.Settings.Concurrency, len(byAccount)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -242,10 +266,13 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 				}
 			}
 			for list := range work {
-				if workerCtx.Err() != nil {
+				select {
+				case <-workerCtx.Done():
 					return
+				case e.accountSlots <- struct{}{}:
 				}
 				runAccount(list)
+				<-e.accountSlots
 			}
 		}()
 	}
@@ -257,9 +284,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 	}
 	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer persistCancel()
-	// Finalization and cancellation must not leave a finished run in cancelling.
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	// The single SQLite connection serializes this transaction with cancelRun's guarded update.
 	tx, err := e.store.db.BeginTx(persistCtx, nil)
 	if err != nil {
 		return err

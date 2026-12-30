@@ -59,6 +59,8 @@ type CredentialAccount struct {
 	ProxyError  string         `json:"-"`
 }
 
+const maxAccountConcurrency = 32
+
 type Settings struct {
 	Fingerprint *FingerprintOptions `json:"fingerprint,omitempty"`
 	Models      map[string]string   `json:"models"`
@@ -140,8 +142,8 @@ func (s Settings) validate(accounts []Account) error {
 			return err
 		}
 	}
-	if s.Concurrency < 1 || s.Concurrency > 32 || s.Timeout < 5 || s.Timeout > 3600 || s.MaxTokens < 0 {
-		return fmt.Errorf("并发需为 1–32，超时需为 5–3600 秒，输出上限为 0 或正整数")
+	if s.Concurrency < 1 || s.Concurrency > maxAccountConcurrency || s.Timeout < 5 || s.Timeout > 3600 || s.MaxTokens < 0 {
+		return fmt.Errorf("并发需为 1–%d，超时需为 5–3600 秒，输出上限为 0 或正整数", maxAccountConcurrency)
 	}
 	for _, a := range accounts {
 		if a.Unsupported != "" {

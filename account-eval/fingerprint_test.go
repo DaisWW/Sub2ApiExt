@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -164,6 +165,57 @@ func TestFingerprintRecheckQueue(t *testing.T) {
 		if _, err = s.queueRechecks(ctx, first); err == nil {
 			t.Fatal("first round saved twice")
 		}
+	}
+}
+
+func TestConcurrentFingerprintPreparationCanCancelWaiter(t *testing.T) {
+	requests := make(chan struct{}, 2)
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer source.Close()
+	f := fingerprintLibrary{cache: filepath.Join(t.TempDir(), "data.bin"), sources: []string{source.URL + "/"}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	done := make(chan struct{})
+	go func() { defer close(done); f.prepare(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+		if state := f.status().State; state != "missing" {
+			t.Errorf("cancelled download left the reference bank %s", state)
+		}
+	}()
+	select {
+	case <-requests:
+	case <-ctx.Done():
+		t.Fatal("first batch did not request the reference bank")
+	}
+	waitCtx, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer stop()
+	if _, err := f.prepare(waitCtx); err == nil || len(requests) != 0 || f.status().State != "preparing" {
+		t.Fatal("second batch interfered with the active reference download")
+	}
+}
+
+func TestCancelledFingerprintBatchKeepsReadyStatus(t *testing.T) {
+	f := fingerprintLibrary{env: fingerprintEnvironment{State: "ready"}, sources: []string{t.TempDir()}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.prepare(ctx); err != context.Canceled || f.status().State != "ready" {
+		t.Fatalf("cancelled batch changed reference status: %v, %+v", err, f.status())
+	}
+}
+
+func TestFingerprintProgressSaveFailureStopsPeers(t *testing.T) {
+	peer, stopPeer := context.WithCancel(context.Background())
+	defer stopPeer()
+	e := &Engine{store: testStore(t), active: map[string]context.CancelFunc{"peer": stopPeer}}
+	worker := accountWorker{Engine: e}
+	// Without a matching running row, the sample cannot be persisted.
+	err := worker.saveFingerprintProgress(Result{Status: "running"})
+	if err == nil || peer.Err() == nil {
+		t.Fatalf("peer still active after progress save failed: %v", err)
 	}
 }
 

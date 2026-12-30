@@ -380,81 +380,218 @@ func TestSnapshotRecoveryKeepsCompletedAndQueuedBatches(t *testing.T) {
 	}
 }
 
-func TestBatchQueueParallelAccountsAndSequentialQuestions(t *testing.T) {
+func startTestEngine(t *testing.T, e *Engine) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	done := make(chan error, 1)
+	go func() { done <- e.loop(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	return ctx
+}
+
+func TestParallelBatchesAndAccountsKeepQuestionOrder(t *testing.T) {
 	s := testStore(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	first, second := testRun(newID()), testRun(newID())
-	second.Suite.Questions[0].Prompt = "second"
-	second.Suite.Questions[1].Prompt = "second2"
-	addRun(t, s, first)
-	addRun(t, s, second)
+	for _, id := range []string{"first", "second"} {
+		r := testRun(id)
+		r.Settings.Models["openai"] = id
+		addRun(t, s, r)
+	}
 	var mu sync.Mutex
-	active := map[int64]int{}
-	order := map[int64][]string{}
-	total, max := 0, 0
-	firstFinished := 0
-	bothStarted := make(chan struct{})
+	order := map[string][]string{}
+	started := 0
+	allStarted := make(chan struct{})
 	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(_ context.Context, id int64) (CredentialAccount, error) {
 		return CredentialAccount{Account: Account{ID: id}}, nil
-	}, evaluate: func(ctx context.Context, a CredentialAccount, _ Settings, q Question) Result {
-		mu.Lock()
-		if active[a.ID] != 0 {
-			t.Error("same account executed in parallel")
-		}
-		if strings.HasPrefix(q.Prompt, "second") && firstFinished != 4 {
-			t.Error("batches overlapped")
-		}
-		active[a.ID]++
-		total++
-		if total > max {
-			max = total
-		}
-		order[a.ID] = append(order[a.ID], q.Prompt)
-		if q.Prompt == "one" && total == 2 {
-			close(bothStarted)
-		}
-		mu.Unlock()
+	}, evaluate: func(ctx context.Context, a CredentialAccount, settings Settings, q Question) Result {
 		if q.Prompt == "one" {
-			// Hold the first request until both accounts enter, even on slow build hosts.
+			// Both batches must reach both accounts before any first answer returns.
+			mu.Lock()
+			started++
+			if started == 4 {
+				close(allStarted)
+			}
+			mu.Unlock()
 			select {
-			case <-bothStarted:
+			case <-allStarted:
 			case <-ctx.Done():
 			}
 		}
+		key := fmt.Sprintf("%s/%d", settings.Models["openai"], a.ID)
 		mu.Lock()
-		active[a.ID]--
-		total--
-		if q.Prompt == "one" || q.Prompt == "two" {
-			firstFinished++
-		}
+		order[key] = append(order[key], q.Prompt)
 		mu.Unlock()
 		return Result{Status: "completed", Answer: q.Prompt}
 	}}
-	done := make(chan error, 1)
-	go func() { done <- e.loop(ctx) }()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		r, _ := s.run(context.Background(), second.ID)
-		if r.Status == "completed" {
-			break
+	ctx := startTestEngine(t, e)
+	for _, id := range []string{"first", "second"} {
+		for {
+			r, err := s.run(ctx, id)
+			if err != nil {
+				t.Fatalf("waiting for both batches to finish: %v", err)
+			}
+			if r.Status == "completed" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("queue stalled")
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	cancel()
-	if err := <-done; err != nil {
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 4 {
+		t.Fatalf("got %d batch/account pairs, want 4", len(order))
+	}
+	for key, v := range order {
+		if strings.Join(v, ",") != "one,two" {
+			t.Fatalf("%s order: %v", key, v)
+		}
+	}
+}
+
+func TestBatchSlotsAndSharedAccountLimit(t *testing.T) {
+	s := testStore(t)
+	first := testRun("first")
+	first.Accounts = nil
+	for id := int64(1); id <= 32; id++ {
+		first.Accounts = append(first.Accounts, Account{ID: id})
+	}
+	first.Suite.Questions = []Question{{Prompt: first.ID}}
+	first.Settings.Concurrency = 32
+	addRun(t, s, first)
+
+	started := make(chan string, 35)
+	releaseOne := make(chan struct{}, 1)
+	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(context.Context, int64) (CredentialAccount, error) {
+		return CredentialAccount{}, nil
+	}, evaluate: func(ctx context.Context, _ CredentialAccount, _ Settings, q Question) Result {
+		started <- q.Prompt
+		select {
+		case <-releaseOne:
+		case <-ctx.Done():
+		}
+		return Result{Status: "completed"}
+	}}
+	ctx := startTestEngine(t, e)
+	waitStart := func(want string) {
+		t.Helper()
+		select {
+		case id := <-started:
+			if id != want {
+				t.Fatalf("started %s, want %s", id, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s did not start", want)
+		}
+	}
+	for range 32 {
+		waitStart("first")
+	}
+	for _, id := range []string{"second", "skip", "third"} {
+		r := testRun(id)
+		r.Accounts = r.Accounts[:1]
+		r.Suite.Questions = []Question{{Prompt: id}}
+		addRun(t, s, r)
+		e.notify()
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("%s exceeded the shared limit of 32 accounts", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseOne <- struct{}{}
+	waitStart("second")
+	if third, err := s.run(ctx, "third"); err != nil || third.Status != "queued" {
+		t.Fatal("third batch did not queue", third.Status, err)
+	}
+	if err := e.cancelRun(ctx, "skip"); err != nil {
 		t.Fatal(err)
 	}
-	if max != 2 {
-		t.Fatalf("max parallelism=%d", max)
+	if skipped, err := s.run(ctx, "skip"); err != nil || skipped.Status != "cancelled" {
+		t.Fatal("queued cancellation did not finish", skipped.Status, err)
 	}
-	for _, v := range order {
-		if strings.Join(v, ",") != "one,two,second,second2" {
-			t.Fatalf("order: %v", v)
+	if err := e.cancelRun(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+	waitStart("third")
+	if err := e.cancelRun(ctx, "second"); err == nil {
+		t.Fatal("cancel accepted for a finished batch")
+	}
+	if first, err := s.run(ctx, "first"); err != nil || first.Status != "running" {
+		t.Fatal("cancelling the second batch affected the first", first.Status, err)
+	}
+}
+
+func TestBatchSaveFailureStopsPeersBeforeWaitingForWorkers(t *testing.T) {
+	s := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER reject_save BEFORE UPDATE OF status ON results
+		WHEN OLD.run_id='first' AND NEW.status='completed' BEGIN SELECT RAISE(FAIL, 'save failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	addRun(t, s, testRun("first"))
+	peer := testRun("peer")
+	peer.Accounts = peer.Accounts[:1]
+	peer.Suite.Questions = []Question{{Prompt: "peer"}}
+	addRun(t, s, peer)
+	addRun(t, s, testRun("queued"))
+	slowStarted, peerStarted, peerStopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	wait := func(ch <-chan struct{}) {
+		select {
+		case <-ch:
+		case <-ctx.Done():
 		}
+	}
+	e := Engine{store: s, wake: make(chan struct{}, 1), load: func(_ context.Context, id int64) (CredentialAccount, error) {
+		return CredentialAccount{Account: Account{ID: id}}, nil
+	}, evaluate: func(request context.Context, a CredentialAccount, _ Settings, q Question) Result {
+		switch {
+		case q.Prompt == "peer":
+			close(peerStarted)
+			<-request.Done()
+			close(peerStopped)
+		case a.ID == 2:
+			close(slowStarted)
+			<-request.Done()
+			// Keep this worker draining until cancellation reaches the other batch.
+			wait(peerStopped)
+		default:
+			wait(slowStarted)
+			wait(peerStarted)
+		}
+		return Result{Status: "completed"}
+	}}
+	if err := e.loop(ctx); ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "save failed") {
+		t.Fatalf("worker failure did not stop both batches promptly: %v, %v", err, ctx.Err())
+	}
+	for id, want := range map[string]string{"peer": "interrupted", "queued": "queued"} {
+		if r, err := s.run(ctx, id); err != nil || r.Status != want {
+			t.Fatalf("%s status = %s, want %s: %v", id, r.Status, want, err)
+		}
+	}
+}
+
+func TestBatchSaveErrorDuringShutdown(t *testing.T) {
+	s := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER reject_stop BEFORE UPDATE OF status ON results
+		WHEN NEW.status='interrupted' BEGIN SELECT RAISE(FAIL, 'shutdown save failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	r := testRun("stopping")
+	r.Accounts = r.Accounts[:1]
+	addRun(t, s, r)
+	e := Engine{store: s, wake: make(chan struct{}, 1), load: func(context.Context, int64) (CredentialAccount, error) {
+		cancel()
+		return CredentialAccount{}, context.Canceled
+	}}
+	if err := e.loop(ctx); err == nil || !strings.Contains(err.Error(), "shutdown save failed") {
+		t.Fatalf("lost persistence error on shutdown: %v", err)
 	}
 }
 
