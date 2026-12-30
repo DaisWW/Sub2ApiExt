@@ -18,10 +18,10 @@
 <label>批次名称（可选）<input id="fp-name" maxlength="60" placeholder="指纹识别"></label>
 <p class="hint" id="fp-environment" role="status"></p>
 <div class="row"><label>每轮样本<select id="fp-count"><option value="1">1 个 · 仅排名</option><option value="2">2 个 · 仅排名</option><option value="3" selected>3 个 · 可计算置信度</option></select></label><label>检测轮数<input id="fp-rounds" type="number" min="1" max="20" value="1"></label><label>轮内并发<select id="fp-parallel"><option>1</option><option>2</option><option selected>3</option></select></label></div>
-<label class="fp-check"><input id="fp-strict" type="checkbox">严格模式（需要 3 个有效且完整返回的样本）</label>
-<label class="fp-check"><input id="fp-recheck" type="checkbox">存疑时自动换题复查两轮（仅限 1 轮、3 个样本）</label>
+<label class="fp-check"><input id="fp-strict" type="checkbox" checked>严格模式（需要 3 个有效且完整返回的样本）</label>
+<label class="fp-check"><input id="fp-recheck" type="checkbox" checked>存疑时自动换题复查两轮（仅限 1 轮、3 个样本）</label>
 <p class="hint">首轮置信度低于 75% 或第一候选与已收录的请求型号不符时复查。每个账户最多追加 6 次请求。</p>
-<label class="fp-check"><input id="fp-tokenizer" type="checkbox">分词器探测（每账户另加最多 22 次请求，独立显示）</label>
+<label class="fp-check"><input id="fp-tokenizer" type="checkbox" checked>分词器探测（每账户另加最多 22 次请求，独立显示）</label>
 <div class="row"><label>响应方式<select id="fp-stream"><option value="">账户默认</option><option value="json">非流式 JSON</option></select></label><label>服务等级<select id="fp-tier"><option value="">上游默认</option><option value="default">default</option><option value="flex">flex</option><option value="fast">fast</option><option value="ultrafast">ultrafast</option></select></label></div>
 </section>
 <div id="model-settings"></div><div class="row"><label id="reasoning-label">OpenAI 推理强度<select id="reasoning"></select></label><label>账户并发<input id="concurrency" type="number" min="1" max="32" value="4"></label></div><p id="reasoning-hint" class="hint"></p><details class="advanced-settings"><summary>高级参数</summary><div id="protocol-settings"></div><div class="row"><label>单题超时（秒）<input id="timeout" type="number" min="5" max="3600" value="1200"></label><label>输出 Token 上限<input id="max-tokens" type="number" min="0" value="0"></label></div><p class="hint">Token 上限 0 使用默认值；Codex OAuth 需设为 0。Anthropic 必填时使用 16384。</p></details><div class="launch"><span id="run-estimate" class="muted"></span><button id="start-run" class="primary">开始测试</button></div><p class="hint">会产生上游用量。关闭页面后继续执行，批次依次进行。</p></div>
