@@ -104,7 +104,7 @@ test('HTML preview is loaded after its result card is attached', async () => {
   assert.equal(firstFrame.attributes.referrerpolicy, 'no-referrer');
   assert.ok(firstFrame.srcdoc.startsWith('<meta http-equiv="Content-Security-Policy"'));
   assert.ok(firstFrame.srcdoc.endsWith(result.html));
-  assert.match(firstFrame.srcdoc, /<script>.*?load/);
+  assert.match(firstFrame.srcdoc, /<style>[^<]*opacity: 0[^<]*<\/style><script>/);
 
   const toggle = find($('#results'), (node) => node.tagName === 'BUTTON');
   toggle.onclick();
@@ -118,26 +118,46 @@ test('HTML preview is loaded after its result card is attached', async () => {
   assert.equal(refreshedFrame.srcdoc, firstFrame.srcdoc);
 });
 
-test('sandbox fits changing artwork and controls without shrinking ordinary pages', () => {
+function previewFrame(document) {
   const prefix = source.slice(source.indexOf('const previewPolicy ='), source.indexOf('function download('));
   const head = vm.runInNewContext(prefix + 'previewHead');
-  const style = {}, events = {}, root = { scrollWidth: 1000, scrollHeight: 600 };
-  const observed = new Set();
-  const artwork = [], scene = { getBoundingClientRect: () => bounds };
-  const icon = { getBoundingClientRect: () => ({ left: -9999, top: 0, right: -9983, bottom: 16, width: 16, height: 16 }) };
-  let bounds = { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600 };
+  const events = {}, steps = [];
+  document.currentScript = { previousElementSibling: { remove: () => steps.push('visible') } };
   const frame = {
-    innerWidth: 500, innerHeight: 350,
-    document: { documentElement: root, createElement: () => style, head: { append() {} }, querySelectorAll: () => artwork },
+    innerWidth: 500, innerHeight: 350, document, Event,
     addEventListener: (type, handler) => { events[type] = handler; },
+    dispatchEvent: (event) => steps.push(event.type),
     requestAnimationFrame: (handler) => { events.paint = handler; },
     ResizeObserver: class {
       constructor(handler) { events.layout = handler; }
       observe(element) { observed.add(element); }
     },
   };
+  const observed = new Set();
   frame.window = frame;
   vm.runInNewContext(head.match(/<script>([\s\S]*?)<\/script>/)[1], frame);
+  return { events, frame, observed, steps };
+}
+
+test('preview repairs an invalid SVG viewport before revealing it and releases plain HTML', () => {
+  for (const invalid of [true, false]) {
+    const { events, steps } = previewFrame({ querySelector: () => invalid, querySelectorAll: () => [] });
+    events.load();
+    assert.deepEqual(steps, []);
+    events.paint();
+    assert.deepEqual(steps, invalid ? ['resize', 'visible'] : ['visible']);
+  }
+});
+
+test('sandbox fits changing artwork and controls without shrinking ordinary pages', () => {
+  const style = {}, root = { scrollWidth: 1000, scrollHeight: 600 };
+  const artwork = [], scene = { getBoundingClientRect: () => bounds };
+  const icon = { getBoundingClientRect: () => ({ left: -9999, top: 0, right: -9983, bottom: 16, width: 16, height: 16 }) };
+  let bounds = { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600 };
+  const { frame, events, observed } = previewFrame({
+    documentElement: root, createElement: () => style, head: { append() {} },
+    querySelector: () => null, querySelectorAll: () => artwork,
+  });
   events.load();
   artwork.push(scene, icon);
   events.paint();

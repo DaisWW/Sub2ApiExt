@@ -346,7 +346,21 @@ function fitPreview() {
   for (const node of artwork) observer.observe(node);
   window.addEventListener('resize', fit);
 }
-const previewHead = previewPolicy + `<script>window.addEventListener('load', () => requestAnimationFrame(${fitPreview}))</script>`;
+// Keep the layout measurable while the answer initializes its viewport.
+const previewHead = previewPolicy + `<style>html { opacity: 0 !important }</style><script>
+  ((cover) => {
+    window.addEventListener('load', () => requestAnimationFrame(() => {
+      try {
+        if (document.querySelector('svg[viewBox*="NaN"], svg[viewBox*="Infinity"]')) {
+          window.dispatchEvent(new Event('resize'));
+        }
+        (${fitPreview})();
+      } finally {
+        cover.remove();
+      }
+    }));
+  })(document.currentScript.previousElementSibling);
+</script>`;
 function showPreview(content, title, html) {
   const frame = el('iframe', { sandbox: 'allow-scripts', title, referrerpolicy: 'no-referrer' });
   content.append(frame);
