@@ -73,6 +73,8 @@ type Channel struct {
 	AccountID             int64
 	AccountName           string
 	AccountRateMultiplier float64
+	LastUsedAt            *time.Time
+	marketLogs            *marketLogPlan
 	BaseURL               string
 	APIKey                string
 	ProxyURL              string

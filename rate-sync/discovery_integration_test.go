@@ -32,7 +32,7 @@ func newDiscoveryTestDB(t *testing.T) (*sql.DB, context.Context) {
 	_, err = db.ExecContext(ctx, `
 CREATE TEMP TABLE accounts (
  id bigint, name text, rate_multiplier numeric, type text, status text DEFAULT 'active',
- schedulable boolean DEFAULT true, deleted_at timestamptz, credentials jsonb, proxy_id bigint
+ schedulable boolean DEFAULT true, deleted_at timestamptz, credentials jsonb, proxy_id bigint, last_used_at timestamptz
 );
 CREATE TEMP TABLE groups (
  id bigint, name text, rate_multiplier numeric DEFAULT 0.1, status text DEFAULT 'active',
@@ -123,6 +123,23 @@ func TestPostgresDiscoverySeparatesGroupAndAccountModes(t *testing.T) {
 				t.Fatal("account discovery lost upstream credentials or bound proxy")
 			}
 		})
+	}
+}
+
+func TestAccountActivityForBillingLogs(t *testing.T) {
+	db, ctx := newDiscoveryTestDB(t)
+	source := NewPostgresChannelSource(db, "account")
+	channels, err := source.List(ctx)
+	if err != nil || len(channels) != 1 || channels[0].LastUsedAt != nil {
+		t.Fatalf("unexpected activity for unused account: %v", err)
+	}
+	used := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := db.ExecContext(ctx, `UPDATE accounts SET last_used_at=$1 WHERE id=4`, used); err != nil {
+		t.Fatal(err)
+	}
+	channels, err = source.List(ctx)
+	if err != nil || len(channels) != 1 || channels[0].LastUsedAt == nil || !channels[0].LastUsedAt.Equal(used) {
+		t.Fatalf("missing account activity: %v", err)
 	}
 }
 

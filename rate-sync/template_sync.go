@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -37,13 +38,41 @@ func (s *Syncer) tryDirectAccountTemplate(
 	var directErr error
 	var failedDirectState *RuleState
 	failedDirectTemplate := ""
+	// billing 临时不可用时，已识别的市场账号仍遵守同站限流。
+	market := state.MarketLogCheckedAt != 0 || state.MarketLogQueuedAt != 0
 	for _, template := range []string{templateSub2APIBilling, templateNewAPIRatio} {
+		if template == templateNewAPIRatio {
+			wait := state.logWait(now, channel, market)
+			if market && (wait == "" || (state.MarketLogCheckedAt == 0 && state.MarketLogQueuedAt == 0)) {
+				// 新账号排队，失败的账号保留补查并让同站等待更久的账号先查。
+				state.MarketLogQueuedAt = now.UnixMilli()
+			}
+			if wait != "" {
+				if state.Template == templateUsageRatio {
+					return false, wait
+				}
+				state.resetCandidate()
+				report.setAccountSource(channel.AccountID, string(wait))
+				return true, wait
+			}
+		}
 		directState := *state
 		if directState.Template != template {
 			directState.resetCandidate()
 			directState.PriceKey = ""
 		}
 		matched, err := s.applyTemplate(ctx, channel, &directState, now, template)
+		if errors.Is(err, errMarketScope) {
+			market = true
+			continue
+		}
+		var denied billingGroupError
+		if errors.As(err, &denied) {
+			state.MarketLogCheckedAt = 0
+			state.MarketLogQueuedAt = 0
+			state.resetCandidate()
+			return true, err
+		}
 		if !matched {
 			if err != nil {
 				directErr = err
@@ -51,6 +80,11 @@ func (s *Syncer) tryDirectAccountTemplate(
 			continue
 		}
 		if err != nil {
+			var limited logLimitError
+			if errors.As(err, &limited) {
+				state.LogRetryAt = limited.retryAt
+				directState.LogRetryAt = limited.retryAt
+			}
 			directErr = err
 			failedState := directState
 			failedDirectState = &failedState
@@ -64,7 +98,15 @@ func (s *Syncer) tryDirectAccountTemplate(
 		if !wasTemplate {
 			s.logger.Printf("[%s] 已自动识别价格模板: %s（上游 %s）", channelLabel(channel), template, host)
 		}
-		return true, s.applyCandidate(ctx, channel, state, rechargeDiscount, report)
+		err = s.applyCandidate(ctx, channel, state, rechargeDiscount, report)
+		if template == templateSub2APIBilling || !market {
+			state.MarketLogCheckedAt = 0
+			state.MarketLogQueuedAt = 0
+		} else if err == nil && !s.config.DryRun {
+			state.MarketLogCheckedAt = now.UnixMilli()
+			state.MarketLogQueuedAt = 0
+		}
+		return true, err
 	}
 
 	// 直接倍率本轮不可用时，不能让旧直接候选跨过失败周期继续参与发布。

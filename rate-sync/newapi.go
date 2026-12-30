@@ -3,10 +3,84 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
+
+var errMarketScope = errors.New("上游 billing 仅返回市场 Key 作用域倍率")
+
+type logLimitError struct{ retryAt int64 }
+
+func (e logLimitError) Error() string {
+	return "NewAPI 实时计费日志接口限流（HTTP 429）"
+}
+
+type marketLogPlan struct {
+	retryAt, accountID, dueAt int64
+}
+
+// 先按域名选出到期最早的市场账号，再启动并发检查。仅有过限流的站点共用查账额度。
+func (s *Syncer) planMarketLogs(channels []Channel) {
+	plans := make(map[string]*marketLogPlan)
+	for i := range channels {
+		ch := &channels[i]
+		_, host, err := s.config.rechargeDiscountForBaseURL(ch.BaseURL)
+		if err != nil {
+			continue
+		}
+		plan := plans[host]
+		if plan == nil {
+			plan = &marketLogPlan{}
+			plans[host] = plan
+		}
+		ch.marketLogs = plan
+		state := s.state.Rules[channelStateKeyForTarget(ch, "account")]
+		if state == nil || (state.MarketLogCheckedAt == 0 && state.MarketLogQueuedAt == 0) ||
+			state.Identity != channelIdentityForTarget(ch, "account") {
+			continue
+		}
+		plan.retryAt = max(plan.retryAt, state.LogRetryAt)
+		due := state.marketLogDue(ch)
+		if plan.accountID == 0 || due < plan.dueAt {
+			plan.accountID, plan.dueAt = ch.AccountID, due
+		}
+	}
+}
+
+func (state *RuleState) marketLogDue(ch *Channel) int64 {
+	if state.MarketLogQueuedAt != 0 {
+		return state.MarketLogQueuedAt
+	}
+	checked := state.MarketLogCheckedAt
+	if checked == 0 || (ch.LastUsedAt != nil && ch.LastUsedAt.UnixMilli() >= checked) {
+		return checked
+	}
+	due := checked + (15 * time.Minute).Milliseconds()
+	if state.LogRetryAt > checked {
+		return min(due, state.LogRetryAt)
+	}
+	return due
+}
+
+func (state *RuleState) logWait(now time.Time, ch *Channel, market bool) skipError {
+	retryAt := state.LogRetryAt
+	if market && ch.marketLogs != nil {
+		retryAt = max(retryAt, ch.marketLogs.retryAt)
+	}
+	if now.UnixMilli() < retryAt {
+		return skipError("计费日志限流，等待至 " + time.UnixMilli(retryAt).Format(time.DateTime))
+	}
+	if market && state.marketLogDue(ch) > now.UnixMilli() {
+		return skipError("市场账号空闲，等待新请求或定期核账")
+	}
+	if market && ch.marketLogs != nil && ch.marketLogs.retryAt != 0 && ch.marketLogs.accountID != ch.AccountID {
+		return skipError("同站市场账号轮流核账，等待下一轮")
+	}
+	return ""
+}
 
 const (
 	newAPILogResponseLimit = 8 * 1024 * 1024
@@ -102,9 +176,6 @@ func (s *Syncer) fetchNewAPIBillingLog(ctx context.Context, channel *Channel) (n
 	if status == http.StatusUnauthorized || status == http.StatusForbidden ||
 		status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
 		return newAPITokenLog{}, fmt.Errorf("NewAPI 无法使用渠道 Key 读取实时计费日志（HTTP %d）", status)
-	}
-	if status == http.StatusTooManyRequests {
-		return newAPITokenLog{}, fmt.Errorf("NewAPI 实时计费日志接口限流（HTTP 429）")
 	}
 	if status < 200 || status >= 300 {
 		return newAPITokenLog{}, fmt.Errorf("读取 NewAPI 实时计费日志返回 HTTP %d", status)

@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const responseLimit = 1024 * 1024
@@ -83,11 +85,30 @@ func newUpstreamRequest(ctx context.Context, endpoint, apiKey string) (*http.Req
 }
 
 func executeUpstreamRequest(ctx context.Context, client *http.Client, req *http.Request, limit int64, target any) (int, error) {
+	if req.URL.Path == "/api/log/token" {
+		// 计费日志可能达到 8 MiB，单独放宽读取时间，不改共享客户端或代理。
+		logClient := *client
+		logClient.Timeout *= 2
+		client = &logClient
+	}
 	resp, err := client.Do(req.Clone(ctx))
 	if err != nil {
 		return 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests && req.URL.Path == "/api/log/token" {
+		return resp.StatusCode, logLimitError{retryAt: retryAfter(resp.Header.Get("Retry-After"), time.Now())}
+	}
+	if resp.StatusCode == http.StatusForbidden && req.URL.Path == "/v1/sub2api/billing" {
+		// 仅传递可识别的分组错误码，原始错误消息可能包含凭据。
+		var denied struct{ Code string }
+		if json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&denied) == nil {
+			switch denied.Code {
+			case "GROUP_DELETED", "GROUP_NOT_ALLOWED":
+				return resp.StatusCode, billingGroupError(denied.Code)
+			}
+		}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, nil
 	}
@@ -95,6 +116,16 @@ func executeUpstreamRequest(ctx context.Context, client *http.Client, req *http.
 		return resp.StatusCode, fmt.Errorf("解析上游响应: %w", err)
 	}
 	return resp.StatusCode, nil
+}
+
+func retryAfter(header string, now time.Time) int64 {
+	if seconds, err := strconv.ParseUint(header, 10, 32); err == nil {
+		return now.Add(time.Duration(seconds) * time.Second).UnixMilli()
+	}
+	if until, err := http.ParseTime(header); err == nil {
+		return until.UnixMilli()
+	}
+	return 0
 }
 
 func (s *Syncer) canRetryProxy(ctx context.Context, err error, index, total int) bool {

@@ -9,6 +9,12 @@ import (
 
 const templateSub2APIBilling = "sub2api_billing"
 
+type billingGroupError string
+
+func (e billingGroupError) Error() string {
+	return "上游分组不可用（HTTP 403 " + string(e) + "）"
+}
+
 // sub2APIKeyBillingResponse is the static account multiplier resolved by Sub2API.
 // effective_rate_multiplier may include a temporary peak coefficient and must not
 // be persisted as the account's base multiplier.
@@ -40,8 +46,7 @@ func (s *Syncer) applySub2APIBillingTemplate(ctx context.Context, channel *Chann
 	if strings.EqualFold(strings.TrimSpace(payload.BillingScope), "token") &&
 		strings.HasPrefix(strings.ToLower(strings.TrimSpace(payload.Group)), "market:") {
 		state.resetCandidate()
-		s.logger.Printf("[%s] 上游 billing 仅返回市场 Key 作用域倍率，继续读取真实计费日志", channelLabel(channel))
-		return false, nil
+		return false, errMarketScope
 	}
 	if payload.ResolvedRateMultiplier == nil {
 		state.resetCandidate()

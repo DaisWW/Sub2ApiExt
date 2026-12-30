@@ -1,5 +1,5 @@
 {
-  "interval": "900s",
+  "interval": "60s",
   "sync_target": "account",
   "manual_account_base_urls": ["https://image.qzcy3.top/api/v1"],
   "recharge_discounts": {

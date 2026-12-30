@@ -39,6 +39,7 @@ SELECT
     a.rate_multiplier::double precision,
     a.credentials->>'base_url',
     a.credentials->>'api_key',
+    a.last_used_at,
     g.id,
     btrim(g.name),
     g.rate_multiplier::double precision,

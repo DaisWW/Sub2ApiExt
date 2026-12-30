@@ -121,6 +121,7 @@ func (s *Syncer) syncDiscoveredChannels(ctx context.Context, channels []Channel,
 			remaining = append(remaining, channel)
 		}
 	}
+	s.planMarketLogs(remaining)
 	regularStats := s.runChannelChecks(ctx, remaining, now, handledGroups, report)
 	return syncStats{
 		checked: manualStats.checked + imageCreaterStats.checked + regularStats.checked,

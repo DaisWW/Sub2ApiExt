@@ -49,6 +49,9 @@ type RuleState struct {
 	Identity              string  `json:"identity"`
 	Template              string  `json:"template,omitempty"`
 	PriceKey              string  `json:"price_key,omitempty"`
+	MarketLogCheckedAt    int64   `json:"market_log_checked_at,omitempty"`
+	MarketLogQueuedAt     int64   `json:"market_log_queued_at,omitempty"`
+	LogRetryAt            int64   `json:"log_retry_at,omitempty"`
 	Day                   string  `json:"day"`
 	Cost                  float64 `json:"cost"`
 	ActualCost            float64 `json:"actual_cost"`

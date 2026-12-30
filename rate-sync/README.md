@@ -1,6 +1,6 @@
 # Sub2API Rate Sync
 
-独立的倍率同步服务，不修改 Sub2API 源码或数据库结构。分组 worker 每 60 秒从 Sub2API 的 PostgreSQL 自动发现可用渠道：只有一个可用账号的分组直接继承该账号倍率；多个账号的分组使用成功请求记录维护快慢成本记忆并动态调价。账户 worker 每 900 秒读取可用账号的上游价格并更新账户倍率。两者都通过 Sub2API Admin API 写回。
+独立的倍率同步服务，不修改 Sub2API 源码或数据库结构。分组 worker 每 60 秒从 Sub2API 的 PostgreSQL 自动发现可用渠道：只有一个可用账号的分组直接继承该账号倍率；多个账号的分组使用成功请求记录维护快慢成本记忆并动态调价。账户 worker 每 60 秒读取可用账号的上游价格并更新账户倍率。两者都通过 Sub2API Admin API 写回。
 
 > 重要：`recharge_discounts` 的值是“充值折扣”，不是最终账户倍率。未列出的域名按 `1.0` 计算，仍会自动同步。例如上游倍率 `0.115`、充值折扣 `0.9`（九折）时，最终写回 `0.1035`（`0.115 × 0.9`）。不能因为配置值为 `0.9` 就直接把账户倍率写成 `0.9`。折扣 `1.0` 不必写入映射。
 
@@ -19,7 +19,7 @@
 
 `sync_target` 可选 `group`（默认）或 `account`。`config.json` 使用 `group`，`account-config.json` 使用 `account`。充值折扣只在账户配置中使用；`recharge_discounts` 只填写需要打折的上游域名。未列出的账号仍自动同步，充值折扣按 `1.0` 计算。新增折扣或修改折扣时只改这个映射，不要再同时维护其他倍率字段。需要保留手动账户倍率的上游填写在账户配置的 `manual_account_base_urls` 中。
 
-账户 worker 的周期是 `900s`（15 分钟）。直接价格、独立用量接口和已启用的共享余额对账只要本轮得到有效的上游倍率，就立即按充值折扣计算并写回，不再等待第二次对账确认。Lucen 和 TokenHorse 的上游倍率在写回前各自乘一次映射中的 `0.9`（覆盖 `lucen.cc`、`xixiapi.io` 和 `ppsubapi.com`）；分组 worker 不会再次乘该充值折扣。
+账户 worker 的周期是 `60s`（1 分钟）。直接价格、独立用量接口和已启用的共享余额对账只要本轮得到有效的上游倍率，就立即按充值折扣计算并写回，不再等待第二次对账确认。Lucen 和 TokenHorse 的上游倍率在写回前各自乘一次映射中的 `0.9`（覆盖 `lucen.cc`、`xixiapi.io` 和 `ppsubapi.com`）；分组 worker 不会再次乘该充值折扣。
 
 账户模式会先按 `manual_account_base_urls` 保留手动账号倍率，再识别需要共享余额对账的 imageCreater 接口；其余上游仍优先读取上游 `/v1/sub2api/billing` 返回的 `resolved_rate_multiplier`，接口不可用或只返回市场 Key 作用域倍率时，再读取 NewAPI 的价格表和最新计费日志，所有直接倍率都不可用时才读取 `/v1/usage`。只要上游返回的 `actual_cost / cost` 能算出有效正倍率，就作为账户候选倍率，不要求当前本地倍率为 `1.0`、最小成本或最小请求数；最终写回值仍会乘 `recharge_discounts` 中对应的充值折扣。`effective_rate_multiplier` 可能包含峰值时段系数，不用于固化账户倍率。Sub2API 本地 `usage_logs.actual_cost` 是按已保存的分组倍率计算的用户收费，不能用于反推上游账号倍率。
 
@@ -76,7 +76,7 @@ q = SUM(COALESCE(account_stats_cost, total_cost) × 请求记录的 account_rate
 
 账户充值折扣只使用 `recharge_discounts`；使用旧折扣配置时需先将字段手动改为新名称，旧字段不会自动转换。
 
-以下通用项均可省略，代码默认值分别是 `300s` 和 `false`；生产配置已显式设置分组 `60s`、账户 `900s`：
+分组和账户的配置模板都将 `interval` 设为 `60s`。省略 `interval` 或 `dry_run` 时，代码使用以下默认值。
 
 ```json
 {
@@ -104,7 +104,7 @@ q = SUM(COALESCE(account_stats_cost, total_cost) × 请求记录的 account_rate
 模板由 Go 代码实现，不再逐渠道配置；仅账户 worker 使用这些模板读取上游价格，分组 worker 不执行上游探测：
 
 1. `sub2api_billing`：读取 `/v1/sub2api/billing` 的 `resolved_rate_multiplier`，直接使用 Sub2API 自动探测并解析的静态倍率；不使用可能包含峰值系数的 `effective_rate_multiplier`。若响应同时标明 `billing_scope=token` 和 `group=market:...`，该倍率未包含市场卖家定价，继续读取 NewAPI 计费证据；识别依据是响应字段，不依赖域名、账户名或倍率是否为 `1.0`。
-2. `newapi_pricing`：每个同步周期都重新读取该 Key 的 `/api/log/token`，从最新一条已计费的真实请求日志确定实际价格组，不缓存价格组或倍率。若 `/api/pricing` 包含该价格组，则读取其当前的 `group_ratio`；若成功返回的公开价格表为空或未列入该市场、私有价格组，或价格接口仅允许网页登录，则直接读取本轮最新计费日志中的有效正倍率 `other.group_ratio`。
+2. `newapi_pricing` 在需要核账时读取该 Key 的 `/api/log/token`，从最新一条已计费的真实请求日志确定实际价格组。若 `/api/pricing` 包含该价格组，则读取其当前的 `group_ratio`。若公开价格表为空、未列入该价格组或要求网页登录，则读取本轮计费日志的 `other.group_ratio`。
 3. `sub2api_usage`：读取 `/v1/usage?days=1`。上游直接倍率不可用时，任一有效的 `actual_cost / cost` 都可作为候选；有新增用量时优先使用新增部分，无新增时使用累计值，不设置最小成本或最小请求数门槛。
 4. `imagecreater_balance`：使用渠道 Key 读取 Base URL 下的 `/user/balance`，将 `todayCost` 与本地账号新增请求的 `COALESCE(account_stats_cost, total_cost)` 对账。余额变化与成本增量允许最多 `0.001 USD`、且不超过窗口成本 `1%` 的金额偏差（另容忍 `1e-9 USD` 浮点误差）；超限时日志列出实际差额。同一上游的所有 Key 仍必须返回相同汇总，请求数必须完全一致，且窗口内只能有一个账号产生正标准成本；一次有效对账得到倍率就立即写回，写回失败时保留目标和水位等待重试。充值、调账、跨日、外部请求或多账号混流导致证据不符时会重置基线并跳过，不依赖网页登录态。
 
@@ -114,7 +114,13 @@ q = SUM(COALESCE(account_stats_cost, total_cost) × 请求记录的 account_rate
 
 千纸[公开计费实现](https://github.com/yxy3635/imageCreater-gptImage2/blob/aab6f26f59f5600c06f9bc2aaaa4192e5770a171/backend/src/main/java/com/qzcy/backend/service/impl/RelayPolicyServiceImpl.java#L336)按 `max(模型基础费用 × 分组倍率, 模型基础费用 × 渠道成本倍率)` 扣费，按次计费和长上下文另有规则，网页价格组倍率不能直接写回。本服务尚未接入千纸独立取价接口；实际部署的 Key 归属、模型基价和扣费口径验证前，继续手动维护，不启用共享余额对账。
 
-无法匹配模板时不会猜测，也不会修改倍率。NewAPI 渠道至少需要产生一条已计费的真实请求日志；日志会直接给出本次计费使用的价格组，避免把覆盖模型较多的高价组误判成当前组。每轮若无法读取或解析实时计费日志，或需要日志倍率回退时缺少有效的 `other.group_ratio`，本地倍率保持不动，并明确记录为同步失败；不会使用旧状态或未包含卖家定价的市场 Key 倍率冒充本轮检查结果。分组 worker 不执行上游价格探测；以后遇到新的稳定价格 API，只需在账户模式代码中新增一个模板适配器，无需扩展每渠道配置。
+账户 worker 每分钟检查一次。对 billing 明确标为 `token` 且分组以 `market:` 开头的市场账号，首次核账或 `accounts.last_used_at` 显示上次成功核账后有新用量时，当轮安排查账。空闲账号在上次成功核账 15 分钟后安排复查。上游其他路径产生的用量可能要等到定期复查才可见。普通 NewAPI 账号仍每轮查账。
+
+`/api/log/token` 的请求时限为 20 秒。收到 HTTP 429 时按 `Retry-After` 等待，支持秒数与 HTTP 日期。有过明确限流的市场账号按域名共享等待时间，到期后每轮最多查一个，先查到期最早的账号，失败后重新排队。普通账号独立等待。等待期间仍检查静态倍率，已有独立用量来源的账号仍可按用量计算。空闲或等待时跳过的账单不作为本轮成功证据。成功核账、排队和重试时间保存在原状态卷，账户凭据变更后重新识别。
+
+上游 billing 明确返回 `GROUP_DELETED` 或 `GROUP_NOT_ALLOWED` 时，保留原倍率并报告分组错误。需在上游恢复分组或授权。普通 403 继续按模板顺序尝试其他来源。
+
+无法匹配模板时保持当前倍率。NewAPI 需要至少一条真实计费记录才能确认价格组。没有有效的实时计费日志和独立用量证据时，禁止从模型覆盖情况猜测价格组，禁止用历史候选或市场 Key 作用域倍率写回。分组 worker 不执行上游取价。
 
 ## 一键部署
 
@@ -137,7 +143,7 @@ deploy.bat
 
 首次安装会优先迁移现有 rate-sync 容器绑定的两个 JSON 配置；没有旧配置时才从 `*.example.json` 创建。以后重新部署会保留 ProgramData 中的真实配置和 Docker 状态卷。容器挂载来自 ProgramData，部署完成后不依赖 Git 工作区。
 
-运行中的同步容器需要读取 Admin API Key、账号、分组和渠道绑定，因此会连接 PostgreSQL。代码只执行查询，部署时通过 `PGOPTIONS` 强制数据库会话只读；倍率更新始终通过 Admin API 完成。Admin API Key 尚未配置时两个容器都会等待；分组容器每 60 秒、账户容器每 900 秒重新检查，配置后自动开始同步。完整 API Key 不写入配置、状态文件或日志。
+运行中的同步容器需要读取 Admin API Key、账号、分组和渠道绑定，因此会连接 PostgreSQL。代码只执行查询，部署时通过 `PGOPTIONS` 强制数据库会话只读；倍率更新始终通过 Admin API 完成。Admin API Key 尚未配置时，两个容器都按各自的同步周期重新检查，配置后自动开始同步。完整 API Key 不写入配置、状态文件或日志。
 
 容器健康检查会读取状态卷中的 `.health.json`：缺少 Admin API Key 时报告“等待”并保持进程健康，这只表示服务正在运行，不表示倍率已经同步；成功发现但当前没有可同步绑定时视为空闲健康周期；有 Key 且存在绑定后，只有实际检查、稳定、预览或更新成功的周期才会刷新成功时间。连续失败超过约三个同步周期后，健康检查会返回失败。
 

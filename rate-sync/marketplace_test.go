@@ -250,7 +250,9 @@ func TestMarketplaceRefreshesEvidenceAfterRestart(t *testing.T) {
 		{http.StatusOK, http.StatusOK, `{"group_ratio":0.066}`, 0.0594, 0.066, 3},
 	} {
 		logStatus, adminStatus, other = step.logStatus, step.adminStatus, step.other
-		if err := syncer.RunOnce(context.Background(), time.Now()); err != nil {
+		now := time.Now().Add(time.Duration(i) * time.Minute)
+		source.channels[0].LastUsedAt = &now
+		if err := syncer.RunOnce(context.Background(), now); err != nil {
 			t.Fatal(err)
 		}
 		state, err := syncer.store.Load()

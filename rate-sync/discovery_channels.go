@@ -56,7 +56,7 @@ func scanChannel(rows *sql.Rows, accountMode bool) (Channel, error) {
 		&channel.BaseURL,
 	}
 	if accountMode {
-		dest = append(dest, &channel.APIKey)
+		dest = append(dest, &channel.APIKey, &channel.LastUsedAt)
 	}
 	dest = append(dest,
 		&channel.Group.ID,
