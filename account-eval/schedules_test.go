@@ -79,8 +79,55 @@ func scheduleFixture(t *testing.T) (*Server, func(string, string, string, any) *
 
 const plansPath = "/account-eval/api/schedules"
 
+func TestScheduleTargets(t *testing.T) {
+	s, request := scheduleFixture(t)
+	p := samplePlan()
+	save := func(ids ...int) int {
+		return request("PUT", plansPath, "admin", map[string]any{"group_ids": ids, "schedule": p}).Code
+	}
+	if code := save(1, 2); code != 400 {
+		t.Fatalf("group with missing model accepted: %d", code)
+	}
+	if code := save(1, 1); code != 200 {
+		t.Fatalf("unselected account blocked save: %d", code)
+	}
+	// An existing plan can still be stopped after the group disappears.
+	ctx := context.Background()
+	if _, err := s.store.db.ExecContext(ctx, "UPDATE schedules SET group_id=99,data=json_set(data,'$.group_id',99)"); err != nil {
+		t.Fatal(err)
+	}
+	if code := save(99); code != 400 {
+		t.Fatalf("enabled missing group: %d", code)
+	}
+	p.Enabled = false
+	if code := save(99, 100); code != 400 {
+		t.Fatalf("created plan for nonexistent group: %d", code)
+	}
+	check := func(want bool) {
+		t.Helper()
+		groups, err := s.store.checkGroups(ctx, checkFilter{groupID: 99})
+		if err != nil || len(groups) != 1 || groups[0].Enabled != want || groups[0].Name != "逻辑测试组" {
+			t.Fatalf("saved group: %+v %v", groups, err)
+		}
+	}
+	check(true)
+	if code := save(99); code != 200 {
+		t.Fatalf("could not disable missing group: %d", code)
+	}
+	check(false)
+}
+
+type repeatedMembership struct{ browserSource }
+
+func (src repeatedMembership) catalog(ctx context.Context) ([]Account, []Group, error) {
+	accounts, groups, err := src.browserSource.catalog(ctx)
+	accounts[0].GroupIDs = []int64{1, 1, 2}
+	return accounts, groups, err
+}
+
 func TestScheduleAdminAndDispatch(t *testing.T) {
 	s, request := scheduleFixture(t)
+	s.source = repeatedMembership{}
 	ctx := context.Background()
 	plan := samplePlan()
 	plan.Settings.Models["anthropic"] = "claude"
@@ -138,6 +185,9 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 			t.Fatal("unexpected batch", run.Name)
 		}
 		id := run.Accounts[0].ID
+		if id == 1 && run.Settings.Concurrency != 1 {
+			t.Fatal("shared batch did not honor the lower concurrency")
+		}
 		if id != 1 && id != 3 {
 			t.Fatal("ineligible", id)
 		}
@@ -205,9 +255,15 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	if ok, err := s.dispatchChecks(ctx, at.Add(2*time.Hour), 0, runOperation{}); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	latest, err := s.store.checkGroups(ctx, 0, 0, time.Time{})
+	latest, err := s.store.checkGroups(ctx, checkFilter{})
 	if err != nil || len(latest) != 1 || len(latest[0].Rounds) != 1 || latest[0].Rounds[0].At.Hour() != 10 {
 		t.Fatal(latest, err)
+	}
+	queued := latest[0].Rounds[0].Accounts
+	if len(queued) != 3 || len(queued[0].Fingerprints) != 1 || queued[0].Fingerprints[0].Status != "queued" ||
+		queued[0].Pelican == nil || queued[0].Pelican.Status != "queued" || queued[0].Pelican.Preview != 0 ||
+		queued[1].Pelican != nil || len(queued[1].Fingerprints) != 0 {
+		t.Fatalf("queued and skipped projections: %+v", queued)
 	}
 	w := request("GET", "/internal/checks?date=2026-01-02&group_id=1", "", nil)
 	history := request("GET", "/internal/checks?group_id=1&account_id=1", "", nil)
@@ -318,7 +374,7 @@ func TestDeletedChecksDoNotLeaveGhostResults(t *testing.T) {
 		if err := s.store.deleteRuns(ctx, []string{r.ID}); err != nil {
 			t.Fatal(err)
 		}
-		groups, err := s.store.checkGroups(ctx, 1, 0, time.Time{})
+		groups, err := s.store.checkGroups(ctx, checkFilter{groupID: 1})
 		if err != nil || len(groups) != 1 || len(groups[0].Rounds) != 1-i {
 			t.Fatalf("rounds after deletion %d: %+v %v", i, groups, err)
 		}

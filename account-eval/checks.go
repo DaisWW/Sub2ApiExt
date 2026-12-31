@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -51,34 +52,39 @@ type checkCandidate struct {
 	Score       float64  `json:"score"`
 }
 
+type checkFilter struct {
+	groupID, accountID int64
+	date               time.Time
+}
+
 func (s *Server) checks(w http.ResponseWriter, r *http.Request) {
-	var date time.Time
-	var group, account int64
+	q := r.URL.Query()
+	var filter checkFilter
 	var err error
-	if day := r.URL.Query().Get("date"); day != "" {
-		date, err = time.ParseInLocation(time.DateOnly, day, beijing)
+	if day := q.Get("date"); day != "" {
+		filter.date, err = time.ParseInLocation(time.DateOnly, day, beijing)
 		if err != nil {
 			bad(w, 400, "日期无效")
 			return
 		}
 	}
-	if value := r.URL.Query().Get("group_id"); value != "" {
-		group, err = strconv.ParseInt(value, 10, 64)
-		if err != nil || group <= 0 {
+	if value := q.Get("group_id"); value != "" {
+		filter.groupID, err = strconv.ParseInt(value, 10, 64)
+		if err != nil || filter.groupID <= 0 {
 			bad(w, 400, "分组无效")
 			return
 		}
 	}
-	if value := r.URL.Query().Get("account_id"); value != "" {
-		account, err = strconv.ParseInt(value, 10, 64)
-		if err != nil || account <= 0 || group == 0 || !date.IsZero() {
+	if value := q.Get("account_id"); value != "" {
+		filter.accountID, err = strconv.ParseInt(value, 10, 64)
+		if err != nil || filter.accountID <= 0 || filter.groupID == 0 || !filter.date.IsZero() {
 			bad(w, 400, "账户历史需指定分组及账户")
 			return
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	groups, err := s.store.checkGroups(ctx, group, account, date)
+	groups, err := s.store.checkGroups(ctx, filter)
 	if err != nil {
 		bad(w, 503, "检测结果暂时不可用")
 		return
@@ -86,37 +92,42 @@ func (s *Server) checks(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, 200, map[string]any{"groups": groups})
 }
 
-func (s *Store) checkGroups(ctx context.Context, group, accountID int64, date time.Time) ([]checkGroup, error) {
-	filter := `c.id=(SELECT h.id FROM check_rounds h WHERE h.group_id=p.group_id
+func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, error) {
+	args := []any{f.groupID, f.accountID}
+	var filter string
+	switch {
+	case f.accountID != 0:
+		filter = `c.id IN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
+            WHERE h.group_id=p.group_id AND a.account_id=?2 ORDER BY h.at DESC,h.id DESC LIMIT 20)`
+	case !f.date.IsZero():
+		filter = "c.at>=?3 AND c.at<?4 AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=c.id)"
+		args = append(args, f.date.Unix(), f.date.AddDate(0, 0, 1).Unix())
+	default:
+		filter = `c.id=(SELECT h.id FROM check_rounds h WHERE h.group_id=p.group_id
             AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=h.id)
             ORDER BY h.at DESC,h.id DESC LIMIT 1)`
-	var args []any
-	if !date.IsZero() {
-		filter = "c.at>=? AND c.at<? AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=c.id)"
-		args = append(args, date.Unix(), date.AddDate(0, 0, 1).Unix())
 	}
-	if accountID != 0 {
-		filter = `c.id IN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
-			WHERE h.group_id=p.group_id AND a.account_id=? ORDER BY h.at DESC,h.id DESC LIMIT 20)`
-		args = append(args, accountID)
-	}
-	args = append(args, accountID, accountID, group, group)
 	rows, err := s.db.QueryContext(ctx, `SELECT p.group_id,p.name,json_remove(p.data,'$.pelican','$.settings'),
         COALESCE(c.id,0),COALESCE(c.at,0),COALESCE(c.manual,0),COALESCE(m.account_id,0),
         COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),
-        COALESCE(x.id,0),COALESCE(x.run_id=m.fp,0),COALESCE(x.status,''),COALESCE(x.mark,''),
-        COALESCE(json_extract(x.data,'$.duration_ms'),0), CASE WHEN x.run_id=m.pelican THEN COALESCE(length(json_extract(x.data,'$.html'))>0,0) ELSE 0 END,
+        COALESCE(x.status,''),COALESCE(x.mark,''),
+        COALESCE(json_extract(x.data,'$.duration_ms'),0),
+        CASE WHEN x.run_id=m.pelican AND x.status='completed' AND length(json_extract(x.data,'$.html'))>0 THEN x.id ELSE 0 END,
         CASE WHEN x.run_id=m.fp THEN COALESCE(json_array_length(x.data,'$.fingerprint.samples'),0) ELSE 0 END,
         CASE WHEN x.run_id=m.fp THEN COALESCE(json_remove(json_extract(x.data,'$.fingerprint'),'$.samples'),'{}') END
         FROM schedules p LEFT JOIN check_rounds c ON c.group_id=p.group_id AND `+filter+`
-        LEFT JOIN check_members m ON m.round_id=c.id AND (?=0 OR m.account_id=?)
+        LEFT JOIN check_members m ON m.round_id=c.id AND (?2=0 OR m.account_id=?2)
         LEFT JOIN results x ON x.account_id=m.account_id AND x.run_id IN (m.fp,m.pelican)
-        WHERE (?=0 OR p.group_id=?)
+        WHERE (?1=0 OR p.group_id=?1)
         ORDER BY p.group_id,c.at DESC,c.id DESC,m.account_id,x.question`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return readCheckGroups(rows)
+}
+
+func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 	groups := []checkGroup{}
 	var g *checkGroup
 	var round *checkRound
@@ -125,13 +136,13 @@ func (s *Store) checkGroups(ctx context.Context, group, accountID int64, date ti
 	now := time.Now()
 	for rows.Next() {
 		var plan, fp []byte
-		var groupID, id, at, cellID int64
+		var groupID, id, at int64
 		var name string
-		var manual, isFP, hasHTML bool
+		var manual bool
 		var member checkAccount
 		var result checkResult
 		if err := rows.Scan(&groupID, &name, &plan, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped,
-			&cellID, &isFP, &result.Status, &result.Mark, &result.Duration, &hasHTML, &result.Samples, &fp); err != nil {
+			&result.Status, &result.Mark, &result.Duration, &result.Preview, &result.Samples, &fp); err != nil {
 			return nil, err
 		}
 		if g == nil || g.ID != groupID {
@@ -161,30 +172,31 @@ func (s *Store) checkGroups(ctx context.Context, group, accountID int64, date ti
 			round.Accounts = append(round.Accounts, member)
 			account = &round.Accounts[len(round.Accounts)-1]
 		}
-		if cellID == 0 {
-			continue
-		}
-		if !isFP {
-			if hasHTML && result.Status == "completed" {
-				result.Preview = cellID
+		if fp != nil {
+			if err := result.readFingerprint(fp); err != nil {
+				return nil, err
 			}
+			account.Fingerprints = append(account.Fingerprints, result)
+		} else if result.Status != "" {
 			account.Pelican = &result
-			continue
 		}
-		var report FingerprintResult
-		if err := json.Unmarshal(fp, &report); err != nil {
-			return nil, err
-		}
-		result.Verdict, result.Leader = report.Verdict, report.Leader
-		if a := report.Analysis; a != nil && report.Verdict != "abnormal" {
-			result.Used, result.Probability = a.UsedOutputs, a.Probability
-			for _, c := range a.Results[:min(len(a.Results), 5)] {
-				result.Ranking = append(result.Ranking, checkCandidate{Name: c.Model, Probability: c.Probability, Score: c.Score})
-			}
-		}
-		account.Fingerprints = append(account.Fingerprints, result)
 	}
 	return groups, rows.Err()
+}
+
+func (r *checkResult) readFingerprint(data []byte) error {
+	var report FingerprintResult
+	if err := json.Unmarshal(data, &report); err != nil {
+		return err
+	}
+	r.Verdict, r.Leader = report.Verdict, report.Leader
+	if a := report.Analysis; a != nil && report.Verdict != "abnormal" {
+		r.Used, r.Probability = a.UsedOutputs, a.Probability
+		for _, c := range a.Results[:min(len(a.Results), 5)] {
+			r.Ranking = append(r.Ranking, checkCandidate{Name: c.Model, Probability: c.Probability, Score: c.Score})
+		}
+	}
+	return nil
 }
 
 func (s *Server) checkPreview(w http.ResponseWriter, r *http.Request) {

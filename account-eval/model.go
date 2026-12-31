@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -89,6 +90,19 @@ type Run struct {
 	Done        int                      `json:"done"`
 }
 
+func (r *Run) prepareQueue() []Result {
+	r.Status = "queued"
+	r.CreatedAt = time.Now().UTC()
+	r.Total = len(r.Accounts) * len(r.Suite.Questions)
+	cells := make([]Result, 0, r.Total)
+	for _, a := range r.Accounts {
+		for q := range r.Suite.Questions {
+			cells = append(cells, Result{AccountID: a.ID, Question: q})
+		}
+	}
+	return cells
+}
+
 type Result struct {
 	capped       bool
 	cacheTokens  int64
@@ -151,41 +165,40 @@ func (s Settings) validate(accounts []Account) error {
 		if a.Unsupported != "" {
 			continue
 		}
-		if f := s.Fingerprint; f != nil {
-			if a.Platform == "openai" && (a.Type == "oauth" || a.Type == "setup_token" || a.Type == "setup-token") && (f.NoStream || s.MaxTokens > 0) {
-				return fmt.Errorf("Codex OAuth 账户 #%d 需要流式响应，输出 Token 上限需设为 0", a.ID)
-			}
-			if f.ServiceTier != "" && a.Platform == "gemini" {
-				return fmt.Errorf("Gemini 账户 #%d 不支持服务等级，请选择上游默认", a.ID)
-			}
-			if (a.Platform == "claude" || a.Platform == "anthropic") && f.ServiceTier != "" && f.ServiceTier != "fast" {
-				return fmt.Errorf("Claude 账户 #%d 仅支持默认或 fast 服务等级", a.ID)
-			}
+		if err := s.validateAccount(a); err != nil {
+			return err
 		}
-		if strings.TrimSpace(s.Models[a.Platform]) == "" {
-			return fmt.Errorf("请为 %s 配置模型", a.Platform)
+	}
+	return nil
+}
+
+func (s Settings) validateAccount(a Account) error {
+	if f := s.Fingerprint; f != nil {
+		if a.Platform == "openai" && (a.Type == "oauth" || a.Type == "setup_token" || a.Type == "setup-token") && (f.NoStream || s.MaxTokens > 0) {
+			return fmt.Errorf("Codex OAuth 账户 #%d 需要流式响应，输出 Token 上限需设为 0", a.ID)
 		}
-		p := s.Protocols[a.Platform]
-		if p != "" && p != "auto" && p != "responses" && p != "chat" {
-			return fmt.Errorf("%s 的请求协议无效", a.Platform)
+		if f.ServiceTier != "" && a.Platform == "gemini" {
+			return fmt.Errorf("Gemini 账户 #%d 不支持服务等级，请选择上游默认", a.ID)
 		}
-		if s.Reasoning != "" && (a.Platform == "openai" || a.Platform == "openai_compatible") {
-			info := a.ModelMetadata[strings.TrimSpace(s.Models[a.Platform])]
-			if info.Reasoning != nil && !*info.Reasoning {
-				return fmt.Errorf("账户 #%d 的模型不支持推理强度，请使用模型默认", a.ID)
-			}
-			if len(info.SupportedReasoningLevels) > 0 {
-				supported := false
-				for _, level := range info.SupportedReasoningLevels {
-					if level == s.Reasoning {
-						supported = true
-						break
-					}
-				}
-				if !supported {
-					return fmt.Errorf("账户 #%d 的模型不支持推理强度 %s", a.ID, s.Reasoning)
-				}
-			}
+		if (a.Platform == "claude" || a.Platform == "anthropic") && f.ServiceTier != "" && f.ServiceTier != "fast" {
+			return fmt.Errorf("Claude 账户 #%d 仅支持默认或 fast 服务等级", a.ID)
+		}
+	}
+	model := strings.TrimSpace(s.Models[a.Platform])
+	if model == "" {
+		return fmt.Errorf("请为 %s 配置模型", a.Platform)
+	}
+	p := s.Protocols[a.Platform]
+	if p != "" && p != "auto" && p != "responses" && p != "chat" {
+		return fmt.Errorf("%s 的请求协议无效", a.Platform)
+	}
+	if s.Reasoning != "" && (a.Platform == "openai" || a.Platform == "openai_compatible") {
+		info := a.ModelMetadata[model]
+		if info.Reasoning != nil && !*info.Reasoning {
+			return fmt.Errorf("账户 #%d 的模型不支持推理强度，请使用模型默认", a.ID)
+		}
+		if len(info.SupportedReasoningLevels) > 0 && !slices.Contains(info.SupportedReasoningLevels, s.Reasoning) {
+			return fmt.Errorf("账户 #%d 的模型不支持推理强度 %s", a.ID, s.Reasoning)
 		}
 	}
 	return nil

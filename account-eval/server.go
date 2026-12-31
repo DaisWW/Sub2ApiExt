@@ -305,20 +305,9 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		bad(w, 400, "任务名称过长")
 		return
 	}
-	run, cells := buildRun(name, suite, accounts, req.Settings, challenges)
+	run := Run{ID: newID(), Name: name, Suite: suite, Accounts: accounts, Settings: req.Settings, Challenges: challenges}
+	cells := run.prepareQueue()
 	s.queueRun(w, r, op, run, cells)
-}
-
-func buildRun(name string, suite Suite, accounts []Account, settings Settings, challenges [][]FingerprintChallenge) (Run, []Result) {
-	run := Run{ID: newID(), Name: name, Suite: suite, Accounts: accounts, Settings: settings, Challenges: challenges, Status: "queued", CreatedAt: time.Now().UTC()}
-	cells := []Result{}
-	for _, a := range accounts {
-		for q := range suite.Questions {
-			cells = append(cells, Result{AccountID: a.ID, Question: q})
-		}
-	}
-	run.Total = len(cells)
-	return run, cells
 }
 
 func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
