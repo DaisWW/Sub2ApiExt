@@ -363,6 +363,39 @@ test('history repeats the model and question per round and distinguishes ranking
   assert.match(content.innerHTML, /钟表/);
 });
 
+test('history counts completed fingerprint scores strictly above 75% independently of the verdict', async () => {
+  const rounds = [
+    { fingerprints: [{ ...fp, probability: 0.75 }, { ...fp, probability: 0.75001, verdict: 'mismatch' }] },
+    { fingerprints: [{ ...fp, probability: 0 }, { ...fp, probability: 1, attempts: [firstAttempt, firstAttempt] }] },
+    { fingerprints: [fp, { ...fp, probability: 0.4 }, { ...fp, probability: 0.2 }] },
+    { fingerprints: [{ ...fp, status: 'failed' }, { ...fp, status: 'waiting_retry' }, { ...fp, probability: null }] },
+    { skipped: '限流', fingerprints: [fp] },
+    { questions: [html] }
+  ].map((a) => ({ at, accounts: [{ account_id: 1, ...a }] }));
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds }] }));
+  await panel.load();
+  await list.trigger('click', selectRow('history'));
+  const source = element('#checkContent').children[0].innerHTML;
+  assert.match(source, /库内置信度 &gt; 75% 的占比 <strong>42\.86%<\/strong>/);
+  assert.match(source, />通过 3 次</);
+  assert.match(source, />未通过 4 次</);
+});
+
+test('history distinguishes missing confidence from zero percent passing', async () => {
+  const member = { ...accounts[0], fingerprints: [{ status: 'completed' }] };
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: [member] }] }] }));
+  await panel.load();
+  for (const rate of ['—', '0.00%']) {
+    await list.trigger('click', selectRow('history'));
+    const source = element('#checkContent').children[0].innerHTML;
+    assert.ok(source.includes(`<strong>${rate}</strong>`));
+    assert.match(source, />通过 0 次</);
+    assert.ok(source.includes(`未通过 ${rate === '—' ? 0 : 1} 次`));
+    element('#closeCheck').onclick();
+    member.fingerprints[0].probability = 0.75;
+  }
+});
+
 test('history can retry failed reads and display an empty result', async () => {
   let calls = 0;
   const { panel, list, element } = setup(() => {

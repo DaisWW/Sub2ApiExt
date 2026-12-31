@@ -9,6 +9,7 @@ const time = (at) => clock.format(new Date(at));
 const requestClock = new Intl.DateTimeFormat('zh-CN', { ...timeOptions, second: '2-digit' });
 const requestTime = (at) => requestClock.format(new Date(at));
 const confidence = (value) => value == null ? '—' : formatPct(value * 100);
+const confidenceThreshold = 0.75;
 const statuses = { queued: '排队中', running: '执行中', completed: '已完成', failed: '请求失败', incomplete: '未完成', interrupted: '已中断', cancelled: '已取消', skipped: '已跳过' };
 const verdicts = { match: '匹配', mismatch: '型号不同', unknown: '库内未收录', low: '低置信度', abnormal: '样本异常' };
 const marks = { pass: '人工通过', fail: '人工未通过', review: '人工待复核' };
@@ -353,6 +354,23 @@ function showDetail(groupID, at, a, backToHistory) {
   };
 }
 
+function historyConfidence(history) {
+  let passed = 0, total = 0;
+  for (const { accounts: [account] } of history) {
+    if (account.skipped) continue;
+    for (const { status, probability } of account.fingerprints || []) {
+      if (status !== 'completed' || !Number.isFinite(probability) || probability < 0 || probability > 1) continue;
+      total++;
+      if (probability > confidenceThreshold) passed++;
+    }
+  }
+  return `<div class="check-confidence">
+    <span>库内置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
+    <span class="check-complete">通过 ${passed} 次</span>
+    <span class="check-review">未通过 ${total - passed} 次</span>
+  </div>`;
+}
+
 function historyTable(history) {
   const rows = history.map(({ at, manual, accounts: [account] }, index) => {
     const when = time(at) + (manual ? ' · 手动' : '');
@@ -381,7 +399,7 @@ async function showHistory(groupID, a) {
       list.textContent = '暂无检测历史';
       return;
     }
-    list.innerHTML = historyTable(history);
+    list.innerHTML = historyConfidence(history) + historyTable(history);
     const caption = `北京时间 · 最近 ${history.length} 次检测`;
     $('#checkTime').textContent = caption;
     list.onclick = ({ target }) => {

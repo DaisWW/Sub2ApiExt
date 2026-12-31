@@ -429,6 +429,8 @@ td { color: var(--soft); }
 .check-attempts ol { padding-left: 20px; }
 #checkDialog:has(.check-history) { width: min(1040px, calc(100vw - 32px)); height: fit-content; }
 .check-history { color: var(--muted); font-size: 13px; }
+.check-confidence { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; margin-bottom: 10px; font-variant-numeric: tabular-nums; }
+.check-confidence strong { margin-left: 6px; color: var(--text); font-size: 16px; }
 .check-history table { font-size: inherit; font-variant-numeric: tabular-nums; }
 .check-history tbody tr { cursor: pointer; }
 .check-history tr:focus-within { background: var(--surface-raised); }
@@ -457,6 +459,7 @@ td { color: var(--soft); }
   .check-table td[data-label]::before { content: attr(data-label) ' · '; color: var(--muted); }
   .check-table td:last-child { grid-column: 1 / -1; }
   #checkDialog:has(.check-history) #checkTitle { font-size: 17px; }
+  .check-confidence span:first-child { flex-basis: 100%; }
   .check-history tr { gap: 6px; padding: 10px 0; align-items: center; }
   .topbar { padding: 0 18px; }
   .brand-subtitle, .live-pill { display: none; }
