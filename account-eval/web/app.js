@@ -30,6 +30,7 @@ async function submitRun(path, payload) {
 function tab(name) {
   state.tab = name; document.querySelectorAll('.tab').forEach((n) => n.classList.toggle('active', n.id === name)); document.querySelectorAll('[data-tab]').forEach((n) => n.classList.toggle('active', n.dataset.tab === name));
   $('#run-detail').hidden = true;
+  if (name === 'schedules') return guard(loadSchedules)();
   if (name === 'compose' || name === 'history') {
     const id = state.selectedRuns[name];
     return (id ? selectRun(id, name).then(refreshRuns) : refreshRuns()).catch((e) => notice(e.message, true));
@@ -88,11 +89,11 @@ function renderAccounts() {
 function selectionChanged() { selectionCount(); renderModels(); estimate(); }
 function settingsFromForm() { return { models: { ...savedSettings.models }, protocols: { ...savedSettings.protocols }, concurrency: Number($('#concurrency').value), timeout_seconds: Number($('#timeout').value), max_tokens: Number($('#max-tokens').value), reasoning: $('#reasoning-label').hidden ? '' : $('#reasoning').value }; }
 function selectedAccounts() { return state.accounts.filter((a) => state.selected.has(a.id)); }
-function modelOptions(platform) {
-  const accounts = selectedAccounts().filter((a) => a.platform === platform), groupIDs = new Set(accounts.flatMap((a) => a.group_ids));
-  const groups = accounts.length ? state.groups.filter((g) => groupIDs.has(g.id)) : state.groups;
+function modelOptions(platform, selection = selectedAccounts(), scope) {
+  const accounts = selection.filter((a) => a.platform === platform), groupIDs = new Set(accounts.flatMap((a) => a.group_ids));
+  const groups = scope || (accounts.length ? state.groups.filter((g) => groupIDs.has(g.id)) : state.groups);
   const channel = new Set(groups.flatMap((g) => g.models?.[platform] || [])), account = new Set(accounts.flatMap((a) => a.models || []));
-  if (!accounts.length) for (const a of state.accounts.filter((a) => a.platform === platform)) for (const model of a.models || []) account.add(model);
+  if (!accounts.length && !scope) for (const a of state.accounts.filter((a) => a.platform === platform)) for (const model of a.models || []) account.add(model);
   return { channel: [...channel].sort(), account: [...account].filter((id) => !channel.has(id)).sort() };
 }
 function latestTextModel(models) {
@@ -104,32 +105,39 @@ function latestTextModel(models) {
   })[0] || '';
 }
 function renderModels() {
-  const platforms = [...new Set(selectedAccounts().map((a) => a.platform))]; if (!platforms.length) platforms.push('openai');
-  const container = $('#model-settings'); container.replaceChildren(); savedSettings.models ||= {}; savedSettings.protocols ||= {};
-  $('#protocol-settings').replaceChildren();
+  renderModelFields('', selectedAccounts(), null, savedSettings, manualModels, renderReasoning);
+}
+function renderModelFields(prefix, accounts, groups, settings, selections, onModel) {
+  const platforms = [...new Set(accounts.map((a) => a.platform))]; if (!platforms.length && !groups) platforms.push('openai');
+  const container = $(`#${prefix}model-settings`); container.replaceChildren(); settings.models ||= {}; settings.protocols ||= {};
+  const protocols = $(`#${prefix}protocol-settings`); protocols.replaceChildren();
   for (const platform of platforms) {
     const box = el('div', { class: 'model-field' }), label = el('label', {}, `${platformLabels[platform] || platform} 模型`), select = el('select', { 'data-model-platform': platform });
-    const options = modelOptions(platform), all = [...options.channel, ...options.account], saved = savedSettings.models[platform] || '', model = manualModels.has(platform) ? saved : latestTextModel(options.channel) || latestTextModel(options.account) || saved, customMode = manualModels.get(platform) === '__custom__';
+    const options = modelOptions(platform, accounts, groups), all = [...options.channel, ...options.account], saved = settings.models[platform] || '', model = selections.has(platform) ? saved : latestTextModel(options.channel) || latestTextModel(options.account) || saved, customMode = selections.get(platform) === '__custom__';
     for (const [kind, ids] of [['渠道配置', options.channel], ['账户配置', options.account]]) { if (!ids.length) continue; const group = el('optgroup', { label: kind }); for (const id of ids) group.append(el('option', { value: id }, id)); select.append(group); }
     if (model && !all.includes(model) && !customMode) select.append(el('option', { value: model }, `${model}（已保存）`));
     if (!model) select.append(el('option', { value: '' }, all.length ? '暂无文本模型，请选择或自定义' : '暂无模型目录，请自定义'));
-    select.append(el('option', { value: '__custom__' }, '自定义模型…')); select.value = customMode ? '__custom__' : model; savedSettings.models[platform] = model;
+    select.append(el('option', { value: '__custom__' }, '自定义模型…')); select.value = customMode ? '__custom__' : model; settings.models[platform] = model;
     const custom = el('input', { placeholder: '输入账户实际支持的模型', 'aria-label': `${platformLabels[platform] || platform} 自定义模型`, hidden: '' });
     custom.hidden = !customMode; custom.value = customMode ? model : '';
-    select.onchange = () => { manualModels.set(platform, select.value); custom.hidden = select.value !== '__custom__'; savedSettings.models[platform] = custom.hidden ? select.value : custom.value.trim(); if (!custom.hidden) custom.focus(); renderReasoning(); };
-    custom.oninput = () => { savedSettings.models[platform] = custom.value.trim(); renderReasoning(); };
+    select.onchange = () => { selections.set(platform, select.value); custom.hidden = select.value !== '__custom__'; settings.models[platform] = custom.hidden ? select.value : custom.value.trim(); if (!custom.hidden) custom.focus(); onModel(); };
+    custom.oninput = () => { settings.models[platform] = custom.value.trim(); onModel(); };
     label.append(select); box.append(label, custom, el('p', { class: 'hint model-hint' }, all.length ? `读取主站渠道与账户配置 · ${all.length} 个候选模型 · 默认选最新文本模型` : '主站尚未配置模型目录，可填写自定义模型。')); container.append(box);
-    if (['openai', 'openai_compatible', 'grok', 'xai'].includes(platform)) { const label = el('label', {}, `${platformLabels[platform] || platform} API Key 协议`), select = el('select'); for (const [value, text] of [['auto', '自动'], ['responses', 'Responses'], ['chat', 'Chat Completions']]) select.append(el('option', { value }, text)); select.value = savedSettings.protocols[platform] || 'auto'; select.onchange = () => { savedSettings.protocols[platform] = select.value; }; label.append(select); $('#protocol-settings').append(label); }
+    if (['openai', 'openai_compatible', 'grok', 'xai'].includes(platform)) { const label = el('label', {}, `${platformLabels[platform] || platform} API Key 协议`), select = el('select'); for (const [value, text] of [['auto', '自动'], ['responses', 'Responses'], ['chat', 'Chat Completions']]) select.append(el('option', { value }, text)); select.value = settings.protocols[platform] || 'auto'; select.onchange = () => { settings.protocols[platform] = select.value; }; label.append(select); protocols.append(label); }
   }
-  renderReasoning();
+  onModel();
+}
+function fillReasoningLevels(select, accounts, models) {
+  let levels = Object.keys(reasoningLabels), known = 0;
+  for (const a of accounts) { const info = a.model_metadata?.[models[a.platform]]; if (!info) continue; const supported = info.reasoning === false ? [] : info.supported_reasoning_levels?.length ? info.supported_reasoning_levels : null; if (!supported) continue; levels = known ? levels.filter((level) => supported.includes(level)) : supported; known++; }
+  select.replaceChildren(); for (const level of levels) select.append(el('option', { value: level }, `${level}${reasoningLabels[level] ? `（${reasoningLabels[level]}）` : ''}`));
+  if (!levels.length) select.append(el('option', { value: '' }, '无可用推理等级')); select.disabled = !levels.length;
+  return { levels, known };
 }
 function renderReasoning() {
   const select = $('#reasoning'), fp = $('#fp-mode').checked, current = fp ? fingerprintReasoning : manualReasoning || 'max', accounts = selectedAccounts().filter((a) => ['openai', 'openai_compatible'].includes(a.platform));
   $('#reasoning-label').hidden = state.selected.size > 0 && !accounts.length; $('#reasoning-hint').hidden = $('#reasoning-label').hidden;
-  let levels = Object.keys(reasoningLabels), known = 0;
-  for (const a of accounts) { const info = a.model_metadata?.[savedSettings.models[a.platform]]; if (!info) continue; const supported = info.reasoning === false ? [] : info.supported_reasoning_levels?.length ? info.supported_reasoning_levels : null; if (!supported) continue; levels = known ? levels.filter((level) => supported.includes(level)) : supported; known++; }
-  select.replaceChildren(); for (const level of levels) select.append(el('option', { value: level }, `${level}${reasoningLabels[level] ? `（${reasoningLabels[level]}）` : ''}`));
-  if (!levels.length) select.append(el('option', { value: '' }, '无可用推理等级')); select.disabled = !levels.length;
+  const { levels, known } = fillReasoningLevels(select, accounts, savedSettings.models);
   const highest = Object.keys(reasoningLabels).reverse().find((level) => levels.includes(level)) || levels.at(-1) || '';
   if (fp) {
     if (levels.length) select.prepend(el('option', {value: ''}, '上游默认'));
@@ -311,52 +319,10 @@ async function renderDetail() {
   await renderResults();
 }
 const previewPolicy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; form-action \'none\'; base-uri \'none\'">';
-function fitPreview() {
-  const artwork = document.querySelectorAll('svg:not(svg svg), canvas, img');
-  if (!artwork.length) return;
-  const root = document.documentElement;
-  const style = document.createElement('style');
-  document.head.append(style);
-  function fit() {
-    style.textContent = '';
-    // Centered artwork can extend past the top and left, outside the scrollable area.
-    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
-    for (const node of artwork) {
-      const box = node.getBoundingClientRect();
-      if (!box.width || !box.height || box.right <= 0 || box.bottom <= 0 || box.top >= innerHeight || box.left >= innerWidth) continue;
-      left = Math.min(left, box.left);
-      top = Math.min(top, box.top);
-      right = Math.max(right, box.right);
-      bottom = Math.max(bottom, box.bottom);
-    }
-    if (left === 0 && top === 0 && right === innerWidth && bottom === innerHeight) return;
-    // Keep long documents scrollable when another screen of content follows the artwork.
-    if (root.scrollHeight - bottom >= innerHeight) return;
-    const width = Math.max(right, root.scrollWidth) - left;
-    const height = Math.max(bottom, root.scrollHeight) - top;
-    const scale = Math.min(innerWidth / width, innerHeight / height);
-    const x = (innerWidth - width * scale) / 2 - left * scale;
-    const y = (innerHeight - height * scale) / 2 - top * scale;
-    style.textContent = `html { overflow: hidden; transform-origin: 0 0; transform: translate(${x}px, ${y}px) scale(${scale}) } body { overflow: visible !important }`;
-  }
-  const observer = new ResizeObserver(fit);
-  for (const node of artwork) observer.observe(node);
-  window.addEventListener('resize', fit);
-}
 // Keep the layout measurable while the answer initializes its viewport.
 const previewHead = previewPolicy + `<style>html { opacity: 0 !important }</style><script>
-  ((cover) => {
-    window.addEventListener('load', () => requestAnimationFrame(() => {
-      try {
-        if (document.querySelector('svg[viewBox*="NaN"], svg[viewBox*="Infinity"]')) {
-          window.dispatchEvent(new Event('resize'));
-        }
-        (${fitPreview})();
-      } finally {
-        cover.remove();
-      }
-    }));
-  })(document.currentScript.previousElementSibling);
+  ${fitPreview}
+  (${preparePreview})(document.currentScript.previousElementSibling);
 </script>`;
 function showPreview(content, title, html) {
   const frame = el('iframe', { sandbox: 'allow-scripts', title, referrerpolicy: 'no-referrer' });
@@ -491,6 +457,7 @@ async function boot() {
   fillCatalogFilters();
   editSuite(suites[0] || blankSuite()); renderAccounts(); renderModels();
   $('#concurrency').value = savedSettings.concurrency || 4; $('#timeout').value = savedSettings.timeout_seconds || 1200; $('#max-tokens').value = savedSettings.max_tokens || 0;
+  if (location.hash === '#schedules' || state.tab === 'schedules') return tab('schedules');
   await refreshRuns();
 }
 document.querySelectorAll('[data-tab]').forEach((b) => { b.onclick = () => tab(b.dataset.tab); });
@@ -572,6 +539,8 @@ function redirectRecords() {
   location.replace('records.html');
   return true;
 }
-window.addEventListener('hashchange', redirectRecords);
+window.addEventListener('hashchange', () => {
+  if (!redirectRecords() && location.hash === '#schedules' && !$('#workbench').hidden) tab('schedules');
+});
 if (!redirectRecords()) guard(boot)();
 setInterval(() => { if (!document.hidden && !$('#workbench').hidden && !state.busy && !state.retrying && ['compose', 'history'].includes(state.tab) && state.runs.some(isActiveRun)) refreshRuns(true).catch((error) => notice(error.message, true)); }, 2500);

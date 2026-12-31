@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/lib/pq"
 )
 
 type Source struct{ db *sql.DB }
@@ -52,7 +54,7 @@ func (s *Source) catalog(ctx context.Context) ([]Account, []Group, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT g.id,g.name,COALESCE(c.model_mapping,'{}'),
+	rows, err = s.db.QueryContext(ctx, `SELECT g.id,g.name,g.status<>'active',COALESCE(c.model_mapping,'{}'),
 		COALESCE((SELECT json_agg(json_build_object('platform',p.platform,'models',p.models))
 		FROM channel_model_pricing p WHERE p.channel_id=c.id),'[]'),COALESCE(g.model_pricing,'[]')
 		FROM groups g LEFT JOIN channel_groups cg ON cg.group_id=g.id
@@ -66,7 +68,7 @@ func (s *Source) catalog(ctx context.Context) ([]Account, []Group, error) {
 	for rows.Next() {
 		var g Group
 		var mapping, pricing, groupPricing []byte
-		if err := rows.Scan(&g.ID, &g.Name, &mapping, &pricing, &groupPricing); err != nil {
+		if err := rows.Scan(&g.ID, &g.Name, &g.Disabled, &mapping, &pricing, &groupPricing); err != nil {
 			return nil, nil, err
 		}
 		g.Models, err = channelModelCatalog(mapping, pricing, groupPricing)
@@ -167,11 +169,15 @@ func (s *Source) credential(ctx context.Context, id int64) (CredentialAccount, e
 	var proxyID sql.NullInt64
 	var protocol, host, user, password, status sql.NullString
 	var port sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT a.id,a.name,a.platform,a.type,a.status,a.credentials,COALESCE(a.extra,'{}'),
+	err := s.db.QueryRowContext(ctx, `SELECT a.id,a.name,a.platform,a.type,a.status,a.schedulable,a.rate_limit_reset_at,a.temp_unschedulable_until,
+		ARRAY(SELECT ag.group_id FROM account_groups ag JOIN groups g ON g.id=ag.group_id
+			WHERE ag.account_id=a.id AND g.deleted_at IS NULL AND g.status='active'),
+		a.credentials,COALESCE(a.extra,'{}'),
 		a.proxy_id,p.protocol,p.host,p.port,p.username,p.password,p.status
 		FROM accounts a LEFT JOIN proxies p ON p.id=a.proxy_id AND p.deleted_at IS NULL
 		AND (p.expires_at IS NULL OR p.expires_at>NOW())
 		WHERE a.id=$1 AND a.deleted_at IS NULL`, id).Scan(&a.ID, &a.Name, &a.Platform, &a.Type, &a.Status,
+		&a.Schedulable, &a.RateLimitResetAt, &a.TempUnschedulableUntil, pq.Array(&a.GroupIDs),
 		&raw, &extra, &proxyID, &protocol, &host, &port, &user, &password, &status)
 	if err != nil {
 		return a, fmt.Errorf("账户已删除或无法读取")

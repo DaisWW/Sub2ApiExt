@@ -45,9 +45,10 @@ type ModelMetadata struct {
 }
 
 type Group struct {
-	ID     int64               `json:"id"`
-	Name   string              `json:"name"`
-	Models map[string][]string `json:"models,omitempty"`
+	Disabled bool                `json:"disabled,omitempty"`
+	ID       int64               `json:"id"`
+	Name     string              `json:"name"`
+	Models   map[string][]string `json:"models,omitempty"`
 }
 
 // Secrets only exist while making an upstream request; they cannot be serialized.
@@ -72,6 +73,7 @@ type Settings struct {
 }
 
 type Run struct {
+	Scheduled   bool                     `json:"scheduled,omitempty"`
 	RetryNumber int                      `json:"retry_number,omitempty"`
 	RetrySuffix string                   `json:"retry_suffix,omitempty"`
 	Challenges  [][]FingerprintChallenge `json:"fingerprint_challenges,omitempty"`

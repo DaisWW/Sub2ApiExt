@@ -26,6 +26,7 @@ func openStore(ctx context.Context, path string) (*Store, error) {
 	CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id),account_id INTEGER NOT NULL,question INTEGER NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL DEFAULT '{}',mark TEXT NOT NULL DEFAULT '',UNIQUE(run_id,account_id,question));
 	CREATE TABLE IF NOT EXISTS run_operations(key TEXT PRIMARY KEY,digest TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE);
 	CREATE INDEX IF NOT EXISTS result_run ON results(run_id);
+	`+scheduleSchema+`
 	UPDATE results SET status='interrupted' WHERE status IN ('queued','running') AND run_id IN (SELECT id FROM runs WHERE status IN ('running','cancelling'));
 	UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');`)
 	if err != nil {
@@ -70,15 +71,22 @@ func (s *Store) createRun(ctx context.Context, r Run, cells []Result) error {
 }
 
 func (s *Store) insertRun(ctx context.Context, r Run, cells []Result, op runOperation) error {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := insertRunTx(ctx, tx, r, cells, op); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertRunTx(ctx context.Context, tx *sql.Tx, r Run, cells []Result, op runOperation) error {
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO runs(id,status,data) VALUES(?,'queued',?)`, r.ID, string(b)); err != nil {
 		return err
 	}
@@ -113,7 +121,7 @@ func (s *Store) insertRun(ctx context.Context, r Run, cells []Result, op runOper
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) runs(ctx context.Context) ([]Run, error) {
@@ -178,6 +186,15 @@ func (s *Store) deleteRuns(ctx context.Context, ids []string) error {
 		}
 		if status == "queued" || status == "running" || status == "cancelling" {
 			return errRunActive
+		}
+		// Remove the member snapshot when the final shared batch is deleted.
+		// Keep the slot itself to prevent a restart from charging it again.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM check_members WHERE round_id IN (
+            SELECT round_id FROM check_members
+            WHERE round_id IN (SELECT round_id FROM check_members WHERE fp=?1 OR pelican=?1)
+            GROUP BY round_id HAVING count(NULLIF(fp,?1)) + count(NULLIF(pelican,?1))=0
+        ) OR (fp=?1 AND pelican IS NULL) OR (pelican=?1 AND fp IS NULL)`, id); err != nil {
+			return fmt.Errorf("删除定时检测快照: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM results WHERE run_id=?`, id); err != nil {
 			return fmt.Errorf("删除任务结果: %w", err)

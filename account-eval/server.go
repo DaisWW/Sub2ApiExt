@@ -54,6 +54,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 
 func (s *Server) handler() http.Handler {
 	api := http.NewServeMux()
+	api.HandleFunc("GET /api/schedules", s.listSchedules)
+	api.HandleFunc("PUT /api/schedules", s.saveSchedules)
+	api.HandleFunc("POST /api/schedules/{id}/run", s.runSchedule)
 	api.HandleFunc("GET /api/records", s.recordSettings)
 	api.HandleFunc("PUT /api/records", s.recordSettings)
 	api.HandleFunc("POST /api/records/search", s.recordSearch)
@@ -173,6 +176,9 @@ func (s *Server) handler() http.Handler {
 	files, _ := fs.Sub(assets, "web")
 	sub.Handle("/", http.FileServer(http.FS(files)))
 	root := http.NewServeMux()
+	// Only /account-eval/ is routed by the public gateway.
+	root.HandleFunc("GET /internal/checks", s.checks)
+	root.HandleFunc("GET /internal/checks/preview/{id}", s.checkPreview)
 	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
@@ -299,8 +305,12 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		bad(w, 400, "任务名称过长")
 		return
 	}
-	run := Run{ID: newID(), Name: name, Suite: suite, Accounts: accounts, Settings: req.Settings, Status: "queued", CreatedAt: time.Now().UTC()}
-	run.Challenges = challenges
+	run, cells := buildRun(name, suite, accounts, req.Settings, challenges)
+	s.queueRun(w, r, op, run, cells)
+}
+
+func buildRun(name string, suite Suite, accounts []Account, settings Settings, challenges [][]FingerprintChallenge) (Run, []Result) {
+	run := Run{ID: newID(), Name: name, Suite: suite, Accounts: accounts, Settings: settings, Challenges: challenges, Status: "queued", CreatedAt: time.Now().UTC()}
 	cells := []Result{}
 	for _, a := range accounts {
 		for q := range suite.Questions {
@@ -308,7 +318,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	run.Total = len(cells)
-	s.queueRun(w, r, op, run, cells)
+	return run, cells
 }
 
 func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
@@ -420,6 +430,7 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 		f.Tokenizer, f.Recheck = false, false
 	}
 	old.ParentID = old.ID
+	old.Scheduled = false
 	old.ID = newID()
 	old.Status = "queued"
 	old.CreatedAt = time.Now().UTC()

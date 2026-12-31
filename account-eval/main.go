@@ -83,6 +83,9 @@ func run(install bool, publicURL string) error {
 	httpServer := &http.Server{Addr: env("EVAL_LISTEN", ":8091"), Handler: server.handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	engineDone := make(chan error, 1)
 	go func() { engineDone <- engine.loop(ctx); stop() }()
+	scheduleDone := make(chan struct{})
+	go func() { defer close(scheduleDone); server.scheduleLoop(ctx) }()
+	defer func() { stop(); <-scheduleDone }()
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- httpServer.ListenAndServe() }()
 	log.Print("账户测评服务已启动")

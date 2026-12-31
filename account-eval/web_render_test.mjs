@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+const preview = readFileSync(new URL('./web/preview.js', import.meta.url), 'utf8');
 
 test('fingerprint defaults to three parallel requests and only adds optional tokenizer probes', () => {
   const html = readFileSync(new URL('./web/index.html', import.meta.url), 'utf8');
@@ -111,7 +112,7 @@ test('HTML preview is loaded after its result card is attached', async () => {
   const start = source.indexOf('const previewPolicy =');
   const end = source.indexOf('function fillCatalogFilters(');
   assert.ok(start >= 0 && end > start);
-  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext(preview + source.slice(start, end), context);
 
   await context.renderResults();
   const find = (node, predicate) => node.children.find(predicate) || node.children.map((child) => find(child, predicate)).find(Boolean);
@@ -144,7 +145,7 @@ test('HTML preview is loaded after its result card is attached', async () => {
 
 function previewFrame(document) {
   const prefix = source.slice(source.indexOf('const previewPolicy ='), source.indexOf('function download('));
-  const head = vm.runInNewContext(prefix + 'previewHead');
+  const head = vm.runInNewContext(preview + prefix + 'previewHead');
   const events = {}, steps = [];
   document.currentScript = { previousElementSibling: { remove: () => steps.push('visible') } };
   const frame = {

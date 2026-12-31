@@ -176,6 +176,18 @@ small, .muted, .hint { color: var(--muted); }
 .test-columns { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 20px; align-items: stretch; }
 .scope-panel, .config-panel { display: flex; flex-direction: column; }
 .config-panel .launch { margin-top: auto; }
+#schedule-form .heading label, #schedule-form .launch .hint { margin: 0; }
+#schedule-form .eval-mode { min-width: 0; }
+#schedule-days { gap: 6px; }
+#schedule-days label { gap: 5px; padding: 6px 9px; }
+#schedule-fp-options { min-width: 0; padding: 0; margin: 0; border: 0; }
+#schedule-groups { display: grid; gap: 8px; margin-top: 12px; max-height: 184px; overflow: auto; }
+#schedule-groups label { margin: 0; overflow-wrap: anywhere; }
+#schedule-groups input { flex: none; }
+.schedule-plan { padding: 14px; border-radius: 8px; background: var(--mint-quiet); color: var(--mint); font-size: 13px; }
+#schedule-times { display: flex; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
+#schedule-times:not(:empty) { margin-top: 10px; }
+#schedule-times span { padding: 3px 7px; border-radius: 5px; background: var(--bg); color: var(--soft); font-size: 12px; }
 .step { display: inline-grid; place-items: center; width: 24px; height: 24px; margin-right: 8px; border-radius: 6px; background: var(--mint-quiet); color: var(--mint); font-size: 12px; }
 .row.suite-picker { align-items: end; flex-wrap: nowrap; }
 .suite-picker > button { margin-bottom: 14px; }

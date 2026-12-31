@@ -51,8 +51,14 @@ func TestWorkbenchBrowserFixture(t *testing.T) {
 	defer up.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(_ context.Context, id int64) (CredentialAccount, error) {
-		return CredentialAccount{Account: Account{ID: id}}, nil
+	e := &Engine{store: s, wake: make(chan struct{}, 1), load: func(ctx context.Context, id int64) (CredentialAccount, error) {
+		accounts, _, _ := (browserSource{}).catalog(ctx)
+		for _, a := range accounts {
+			if a.ID == id {
+				return CredentialAccount{Account: a}, nil
+			}
+		}
+		return CredentialAccount{}, fmt.Errorf("missing fixture account")
 	}, evaluate: func(ctx context.Context, a CredentialAccount, settings Settings, q Question) Result {
 		if settings.Fingerprint != nil {
 			if a.ID == 2 {

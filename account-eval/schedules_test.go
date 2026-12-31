@@ -1,0 +1,368 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func samplePlan() Schedule {
+	p := Schedule{Enabled: true, Start: "08:00", End: "22:00", Interval: 120, Weekdays: []int{1, 2, 3, 4, 5}, Settings: testRun("test").Settings,
+		Pelican: &Question{Name: "鹈鹕", Format: "html", Prompt: "private-prompt"}}
+	p.Settings.Fingerprint = &FingerprintOptions{Count: 3, Rounds: 1, Parallel: 3}
+	return p
+}
+
+func TestScheduleTimeWindow(t *testing.T) {
+	p := samplePlan()
+	if err := p.validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Friday. The next slot after 20:00 is Monday morning.
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, beijing)
+	for _, tc := range []struct{ from, want int }{{0, 8}, {8, 8}, {9, 10}, {20, 20}, {21, 80}, {22, 80}, {23, 80}} {
+		at, end := p.next(day.Add(time.Duration(tc.from) * time.Hour).UTC())
+		if !at.Equal(day.Add(time.Duration(tc.want)*time.Hour)) || end.Hour() != 22 {
+			t.Fatal(tc, at, end)
+		}
+	}
+	p.Enabled = false
+	if at, _ := p.next(day); !at.IsZero() {
+		t.Fatal(at)
+	}
+	for _, change := range []func(*Schedule){
+		func(p *Schedule) { p.End = p.Start }, func(p *Schedule) { p.Interval = 0 }, func(p *Schedule) { p.Weekdays = []int{0} },
+		func(p *Schedule) { p.Weekdays = nil }, func(p *Schedule) { p.Pelican.Format = "text" }, func(p *Schedule) { p.Settings.Fingerprint = nil; p.Pelican = nil },
+	} {
+		p := samplePlan()
+		change(&p)
+		if p.validate() == nil {
+			t.Fatal("invalid plan accepted")
+		}
+	}
+}
+
+func scheduleFixture(t *testing.T) (*Server, func(string, string, string, any) *httptest.ResponseRecorder) {
+	t.Helper()
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		role := "user"
+		if r.Header.Get("Authorization") == "Bearer admin-fixture" {
+			role = "admin"
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"role":%q,"status":"active","id":1}}`, role)
+	}))
+	t.Cleanup(auth.Close)
+	store := testStore(t)
+	e := &Engine{store: store, wake: make(chan struct{}, 1)}
+	s := &Server{store: store, engine: e, source: browserSource{}, gateway: &Gateway{base: auth.URL, client: auth.Client()}}
+	h := s.handler()
+	return s, func(method, path, role string, body any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, strings.NewReader(string(raw)))
+		r.Header.Set("Content-Type", "application/json")
+		if role != "" {
+			r.Header.Set("Authorization", "Bearer "+role+"-fixture")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+}
+
+const plansPath = "/account-eval/api/schedules"
+
+func TestScheduleAdminAndDispatch(t *testing.T) {
+	s, request := scheduleFixture(t)
+	ctx := context.Background()
+	plan := samplePlan()
+	plan.Settings.Models["anthropic"] = "claude"
+	save := func(ids ...int) *httptest.ResponseRecorder {
+		return request("PUT", plansPath, "admin", map[string]any{"group_ids": ids, "schedule": plan})
+	}
+	for _, role := range []string{"", "user"} {
+		want := 403
+		if role == "" {
+			want = 401
+		}
+		for _, method := range []string{"GET", "PUT", "POST"} {
+			path := plansPath
+			if method == "POST" {
+				path += "/1/run"
+			}
+			if w := request(method, path, role, nil); w.Code != want {
+				t.Fatal(w.Code, w.Body)
+			}
+		}
+	}
+	if w := save(1, 999); w.Code != 400 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if plans, err := s.store.schedules(ctx); err != nil || len(plans) != 0 {
+		t.Fatal("partial update", err)
+	}
+	if w := save(1, 2); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	plan.End = "09:00"
+	plan.Settings.Concurrency = 1
+	plan.Pelican.Name = "同题另一名称"
+	if w := save(1); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	at := time.Date(2026, 1, 2, 8, 0, 27, 0, beijing)
+	dispatch := func(now time.Time, want bool) {
+		t.Helper()
+		if ok, err := s.dispatchChecks(ctx, now, 0, runOperation{}); err != nil || ok != want {
+			t.Fatalf("dispatch %v: %v %v", now, ok, err)
+		}
+	}
+	clock := func(after time.Duration) func() time.Time { return func() time.Time { return at.Add(after) } }
+	dispatch(at.Add(-time.Minute), false)
+	dispatch(at, true)
+	dispatch(at, false)
+	dispatch(at.Add(2*time.Hour), false)
+	runs, err := s.store.runs(ctx)
+	if err != nil || len(runs) != 4 {
+		t.Fatalf("expected one batch per platform and test, got %d: %v", len(runs), err)
+	}
+	for _, run := range runs {
+		if !run.Scheduled || len(run.Accounts) != 1 || run.Total != 1 {
+			t.Fatal("unexpected batch", run.Name)
+		}
+		id := run.Accounts[0].ID
+		if id != 1 && id != 3 {
+			t.Fatal("ineligible", id)
+		}
+		if !s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) || s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(14*time.Hour)) {
+			t.Fatal("shared deadline")
+		}
+	}
+	if w := request("POST", plansPath+"/1/run", "admin", struct{}{}); w.Code != 409 {
+		t.Fatal(w.Code, w.Body)
+	}
+	plan.End = "08:30"
+	if w := save(2); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, run := range runs {
+		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) {
+			t.Fatal("edited schedule still permits old requests")
+		}
+	}
+	plan.Enabled = false
+	if w := save(2); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	for _, run := range runs {
+		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) {
+			t.Fatal("disabled group still active")
+		}
+	}
+	manual := testRun("manual")
+	addRun(t, s.store, manual)
+	id, _, err := s.engine.claimBatch(ctx)
+	if err != nil || id != "manual" {
+		t.Fatal("manual priority", id, err)
+	}
+	s.engine.active[id]()
+	if _, err = s.store.db.ExecContext(ctx, "UPDATE runs SET status='completed'"); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(at, false)
+	if w := request("POST", plansPath+"/2/run", "admin", struct{}{}); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+}
+
+func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
+	s, request := scheduleFixture(t)
+	ctx := context.Background()
+	plan := samplePlan()
+	if w := request("PUT", plansPath, "admin", map[string]any{"group_ids": []int{1}, "schedule": plan}); w.Code != 200 {
+		t.Fatal(w.Code, w.Body)
+	}
+	at := time.Date(2026, 1, 2, 8, 0, 0, 0, beijing)
+	if ok, err := s.dispatchChecks(ctx, at, 0, runOperation{}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	manual := testRun("private")
+	addRun(t, s.store, manual)
+	db := s.store.db
+	if _, err := db.ExecContext(ctx, `UPDATE results SET status='completed',data='{"html":"<svg>private-manual</svg>","answer":"private-answer"}';
+        UPDATE results SET data='{"html":"<svg>public-pelican</svg>","answer":"private-answer","error":"private-error"}' WHERE run_id IN (SELECT pelican FROM check_members);
+        UPDATE results SET data='{"fingerprint":{"leader":"candidate","verdict":"match","samples":[{"text":"private-sample"}],"analysis":{"probability":0.92,"used_outputs":1,"results":[{"model":"candidate","score":1}]}}}' WHERE run_id IN (SELECT fp FROM check_members);
+        UPDATE runs SET status='completed'`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.dispatchChecks(ctx, at.Add(2*time.Hour), 0, runOperation{}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	latest, err := s.store.checkGroups(ctx, 0, 0, time.Time{})
+	if err != nil || len(latest) != 1 || len(latest[0].Rounds) != 1 || latest[0].Rounds[0].At.Hour() != 10 {
+		t.Fatal(latest, err)
+	}
+	w := request("GET", "/internal/checks?date=2026-01-02&group_id=1", "", nil)
+	history := request("GET", "/internal/checks?group_id=1&account_id=1", "", nil)
+	if history.Code != 200 || strings.Count(history.Body.String(), `"account_id":1`) != 2 || strings.Contains(history.Body.String(), `"account_id":2`) {
+		t.Fatal("account history", history.Body)
+	}
+	if w.Code != 200 || strings.Contains(w.Body.String(), "private-") || strings.Contains(w.Body.String(), "<svg") {
+		t.Fatal(w.Code, w.Body)
+	}
+	var result struct {
+		Groups []checkGroup `json:"groups"`
+	}
+	if err = json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	rounds := result.Groups[0].Rounds
+	if len(rounds) != 2 || len(rounds[1].Accounts) != 3 || rounds[1].Accounts[1].Skipped == "" {
+		t.Fatal(rounds)
+	}
+	a := rounds[1].Accounts[0]
+	if a.Pelican == nil || a.Pelican.Preview == 0 || len(a.Fingerprints) != 1 || len(a.Fingerprints[0].Ranking) != 1 || *a.Fingerprints[0].Probability != .92 {
+		t.Fatal(a)
+	}
+	preview := func(id int64) *httptest.ResponseRecorder {
+		return request("GET", fmt.Sprintf("/internal/checks/preview/%d", id), "", nil)
+	}
+	w = preview(a.Pelican.Preview)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "public-pelican") || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox allow-scripts") {
+		t.Fatal(w.Code, w.Body)
+	}
+	cells, err := s.store.results(ctx, manual.ID, false)
+	if err != nil || preview(cells[0].ID).Code != 404 {
+		t.Fatal("private result leaked", err)
+	}
+	var run string
+	if err = db.QueryRowContext(ctx, "SELECT run_id FROM results WHERE id=?", a.Pelican.Preview).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.deleteRuns(ctx, []string{run}); err != nil || preview(a.Pelican.Preview).Code != 404 {
+		t.Fatal("deleted preview", err)
+	}
+}
+
+func TestQueuedCheckRevalidatesAccount(t *testing.T) {
+	s, request := scheduleFixture(t)
+	ctx := context.Background()
+	p := samplePlan()
+	p.Settings.Fingerprint = nil
+	if w := request("PUT", plansPath, "admin", map[string]any{"group_ids": []int{1}, "schedule": p}); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	if w := request("POST", plansPath+"/1/run", "admin", struct{}{}); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	runs, err := s.store.runs(ctx)
+	if err != nil || len(runs) != 1 {
+		t.Fatal(err, len(runs))
+	}
+	a := runs[0].Accounts[0]
+	s.engine.load = func(context.Context, int64) (CredentialAccount, error) { return CredentialAccount{Account: a}, nil }
+	calls := 0
+	s.engine.evaluate = func(context.Context, CredentialAccount, Settings, Question) Result {
+		calls++
+		return Result{Status: "completed"}
+	}
+	worker := accountWorker{Engine: s.engine, scheduledRun: runs[0].ID}
+	ask := func() string { return worker.ask(ctx, a.ID, p.Settings, *p.Pelican).Status }
+	a.Schedulable = false
+	if ask() != "interrupted" {
+		t.Error("request reached stopped account")
+	}
+	a.Schedulable = true
+	until := time.Now().Add(time.Hour)
+	a.RateLimitResetAt = &until
+	if ask() != "interrupted" {
+		t.Error("request reached rate-limited account")
+	}
+	a.RateLimitResetAt = nil
+	a.GroupIDs = []int64{2}
+	if ask() != "interrupted" {
+		t.Error("request reached removed member")
+	}
+	a.GroupIDs = []int64{1}
+	if ask() != "completed" || calls != 1 {
+		t.Errorf("upstream calls = %d, want 1", calls)
+	}
+}
+
+func TestDeletedChecksDoNotLeaveGhostResults(t *testing.T) {
+	s, request := scheduleFixture(t)
+	ctx := context.Background()
+	p := samplePlan()
+	if w := request("PUT", plansPath, "admin", map[string]any{"group_ids": []int{1}, "schedule": p}); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	at := time.Date(2026, 1, 2, 8, 0, 0, 0, beijing)
+	if ok, err := s.dispatchChecks(ctx, at, 0, runOperation{}); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	runs, err := s.store.runs(ctx)
+	if err != nil || len(runs) != 2 {
+		t.Fatal(err, len(runs))
+	}
+	if _, err := s.store.db.ExecContext(ctx, "UPDATE runs SET status='completed'"); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range runs {
+		if err := s.store.deleteRuns(ctx, []string{r.ID}); err != nil {
+			t.Fatal(err)
+		}
+		groups, err := s.store.checkGroups(ctx, 1, 0, time.Time{})
+		if err != nil || len(groups) != 1 || len(groups[0].Rounds) != 1-i {
+			t.Fatalf("rounds after deletion %d: %+v %v", i, groups, err)
+		}
+	}
+	if ok, err := s.dispatchChecks(ctx, at, 0, runOperation{}); ok || err != nil {
+		t.Fatal("deleted slot replayed", ok, err)
+	}
+}
+
+func TestManualScheduleReplayAfterCompletion(t *testing.T) {
+	s, request := scheduleFixture(t)
+	ctx := context.Background()
+	p := samplePlan()
+	if w := request("PUT", plansPath, "admin", map[string]any{"group_ids": []int{1}, "schedule": p}); w.Code != 200 {
+		t.Fatal(w.Body)
+	}
+	post := func() string {
+		r := httptest.NewRequest("POST", plansPath+"/1/run", strings.NewReader("{}"))
+		r.Header.Set("Authorization", "Bearer admin-fixture")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", "manual-check")
+		w := httptest.NewRecorder()
+		s.handler().ServeHTTP(w, r)
+		if w.Code != 200 {
+			t.Fatal(w.Code, w.Body)
+		}
+		var receipt Run
+		if err := json.Unmarshal(w.Body.Bytes(), &receipt); err != nil || receipt.ID == "" {
+			t.Fatal("missing manual receipt", err)
+		}
+		return receipt.ID
+	}
+	first := post()
+	if post() != first {
+		t.Fatal("in-flight check duplicated")
+	}
+	if _, err := s.store.db.ExecContext(ctx, "UPDATE runs SET status='completed'; UPDATE check_rounds SET at=at-60"); err != nil {
+		t.Fatal(err)
+	}
+	if post() != first {
+		t.Fatal("receipt changed")
+	}
+	runs, err := s.store.runs(ctx)
+	if err != nil || len(runs) != 2 {
+		t.Fatal("manual request replayed", err, len(runs))
+	}
+}

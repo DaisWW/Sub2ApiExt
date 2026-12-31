@@ -88,7 +88,7 @@ func (e *Engine) claimBatch(ctx context.Context) (string, context.Context, error
 	}
 	var id string
 	err := e.store.db.QueryRowContext(ctx, `UPDATE runs SET status='running'
-		WHERE seq=(SELECT seq FROM runs WHERE status='queued' ORDER BY seq LIMIT 1) RETURNING id`).Scan(&id)
+		WHERE seq=(SELECT seq FROM runs WHERE status='queued' ORDER BY json_extract(data,'$.scheduled') IS TRUE,seq LIMIT 1) RETURNING id`).Scan(&id)
 	if err == sql.ErrNoRows {
 		return "", nil, nil
 	}
@@ -139,7 +139,8 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 
 type accountWorker struct {
 	*Engine
-	upstream Evaluator
+	scheduledRun string
+	upstream     Evaluator
 }
 
 func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q Question) Result {
@@ -148,6 +149,14 @@ func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q 
 	a, err := e.load(requestCtx, accountID)
 	if err != nil {
 		return Result{Status: "failed", FailureStage: "读取账户", Error: "无法读取账户凭据"}
+	}
+	if e.scheduledRun != "" {
+		if reason := skipAccount(a.Account, time.Now()); reason != "" {
+			return Result{Status: "interrupted", FailureStage: "定时检测", Error: reason}
+		}
+		if !e.store.permitCheck(requestCtx, e.scheduledRun, a.Account, time.Now) {
+			return Result{Status: "interrupted", FailureStage: "定时检测", Error: "检测时段已结束、分组已变更或无法确认计划"}
+		}
 	}
 	if e.evaluate != nil {
 		return e.evaluate(requestCtx, a, s, q)
@@ -208,6 +217,9 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 			defer wg.Done()
 			runAccount := func(list []Result) {
 				worker := accountWorker{Engine: e, upstream: Evaluator{allowPrivate: e.allowPrivate, direct: newDirectClient(e.allowPrivate)}}
+				if r.Scheduled {
+					worker.scheduledRun = id
+				}
 				defer worker.upstream.direct.CloseIdleConnections()
 				for _, cell := range list {
 					if workerCtx.Err() != nil {
