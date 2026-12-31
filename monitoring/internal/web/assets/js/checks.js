@@ -109,14 +109,15 @@ function reference({ previous }) {
 function fingerprintComparison(fp, model) {
   if (fp.status !== 'completed') return { target: model };
   const first = fp.leader;
+  if (fp.verdict === 'unknown' || fp.verdict === 'abnormal') return { target: model, first };
   // Older evaluators only identify the target through a match or the published top five.
-  const ranked = !fp.target_model && (fp.verdict === 'low' || fp.verdict === 'mismatch')
+  const ranked = !fp.target_model && first !== model && (fp.verdict === 'low' || fp.verdict === 'mismatch')
     ? fp.ranking?.find((c) => c.name === model) : null;
   const known = fp.target_model || (fp.verdict === 'match' && first) || ranked?.name;
   const target = known || model;
   const different = fp.verdict === 'mismatch' || (fp.verdict === 'low' && first && known && first !== known);
-  const same = first && first === target && fp.verdict !== 'unknown';
-  const probability = same ? fp.probability : fp.target_probability ?? ranked?.probability;
+  const same = !different && first && first === target;
+  const probability = fp.target_probability ?? (same ? fp.probability : ranked?.probability);
   return { target, first, same, different, probability };
 }
 
@@ -456,18 +457,19 @@ function showDetail(at, a, { groupID, back }) {
 }
 
 function modelConfidence(group, account) {
-  return group.confidence_by_model?.[account.model]?.[account.account_id];
+  return group.target_confidence_by_model?.[account.model]?.[account.account_id];
 }
 
-// Older account-wide summaries can mix models. Recount the selected model from history.
+// Older summaries counted the first candidate, even when it was a different model.
 function legacyConfidence(history, model) {
   let rounds = 0, passed = 0, total = 0;
   for (const { accounts: [account] } of history) {
     if (account.model !== model) continue;
     rounds++;
     if (account.skipped) continue;
-    for (const { status, verdict, probability } of account.fingerprints || []) {
-      if (status !== 'completed' || verdict === 'abnormal' || !Number.isFinite(probability) || probability < 0 || probability > 1) continue;
+    for (const fp of account.fingerprints || []) {
+      const { probability } = fingerprintComparison(fp, model);
+      if (!Number.isFinite(probability) || probability < 0 || probability > 1) continue;
       total++;
       if (probability > confidenceThreshold) passed++;
     }
@@ -478,7 +480,7 @@ function legacyConfidence(history, model) {
 function confidenceSummary({ rounds, passed, total }, model) {
   const scope = model ? `${esc(model)} · ${esc(rounds)} 次检测` : `同模型 ${esc(rounds)} 次`;
   return `<div class="check-confidence">
-    <span>第一候选置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
+    <span>目标模型置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
     <span class="check-scope">${scope}</span>
     <span class="check-complete">通过 ${esc(passed)} 次</span>
     <span class="check-review">未通过 ${total - passed} 次</span>

@@ -282,15 +282,23 @@ func TestCheckListConfidence(t *testing.T) {
 			SELECT round_id,account_id,0,'run'||round_id FROM check_members WHERE account_id<>3;
 		INSERT INTO results(run_id,account_id,question,status,data)
 			SELECT run_id,account_id,0,CASE WHEN round_id=21 THEN 'running' ELSE 'completed' END,
-				json_object('fingerprint',json_object('verdict','mismatch','analysis',json_object('probability',
-				CASE WHEN round_id=22 THEN 0 WHEN round_id=2 THEN 0.75 ELSE 0.9 END)))
+				'{"fingerprint":{"verdict":"match","leader":"M","analysis":{"probability":0.9,"results":[{"model":"M","probability":0.9}]}}}'
 			FROM check_items;
-		UPDATE results SET data='{"fingerprint":{"verdict":"abnormal","analysis":{"probability":1}}}' WHERE run_id='run19';
+		UPDATE results SET data='{"fingerprint":{"verdict":"mismatch","leader":"other","analysis":{"probability":0.99,
+			"results":[{"model":"other","probability":0.99},{"model":"M","probability":0.01}]}}}' WHERE run_id='run22';
+		UPDATE results SET data='{"fingerprint":{"verdict":"abnormal","analysis":{"probability":1,"results":[{"model":"M","probability":1}]}}}' WHERE run_id='run19';
 		UPDATE results SET data='{}' WHERE run_id='run18';
+		UPDATE results SET data='{"fingerprint":{"verdict":"match","leader":"M","analysis":{"probability":0.75,"results":[{"model":"M","probability":0.75}]}}}' WHERE run_id='run2';
 		INSERT INTO results(run_id,account_id,question,status,data) VALUES
-			('run2',1,1,'completed','{"fingerprint":{"analysis":{"probability":0.75001}}}'),
-			('run2',1,2,'completed','{"fingerprint":{"analysis":{"probability":1.1}}}'),
-			('run2',1,3,'failed','{"fingerprint":{"analysis":{"probability":0.99}}}');`)
+			('run2',1,1,'completed','{"fingerprint":{"verdict":"match","leader":"M","analysis":{"probability":0.75001,"results":[{"model":"M","probability":0.75001}]}}}'),
+			('run2',1,2,'completed','{"fingerprint":{"verdict":"match","leader":"M","analysis":{"probability":1.1,"results":[{"model":"M","probability":1.1}]}}}'),
+			('run2',1,3,'failed','{"fingerprint":{"verdict":"match","leader":"M","analysis":{"probability":0.99,"results":[{"model":"M","probability":0.99}]}}}'),
+			('run2',1,4,'completed','{"model":"mapped","fingerprint":{"verdict":"mismatch","leader":"other","reference_model":"alias",
+				"analysis":{"probability":1,"results":[{"model":"other","probability":1},{"model":"B"},{"model":"C"},{"model":"D"},{"model":"E"},{"model":"alias","probability":0}]}}}'),
+			('run2',1,5,'completed','{"model":"mapped","fingerprint":{"verdict":"low","leader":"other",
+				"analysis":{"probability":0.6,"results":[{"model":"other","probability":0.6},{"model":"mapped","probability":0.4}]}}}'),
+			('run2',1,6,'completed','{"fingerprint":{"verdict":"unknown","leader":"other","analysis":{"probability":0.99,"results":[{"model":"other","probability":0.99}]}}}'),
+			('run2',1,7,'completed','{"fingerprint":{"verdict":"mismatch","leader":"other","analysis":{"probability":0.99,"results":[{"model":"M"}]}}}');`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +312,8 @@ func TestCheckListConfidence(t *testing.T) {
 		return data.Groups
 	}
 	// The most recent 20 visits include skipped/pending visits. Within that
-	// window 3..17 and the extra draw on visit 2 pass, exactly .75 does not.
-	want := checkConfidence{Rounds: 20, Passed: 16, Total: 17}
+	// window 3..17 and .75001 pass. The target scores .75, 0 and .4 do not.
+	want := checkConfidence{Rounds: 20, Passed: 16, Total: 19}
 	latest := read("")
 	if len(latest) != 2 || len(latest[0].Rounds) != 1 || len(latest[1].Rounds) != 1 {
 		t.Fatal("expected one latest round per group", latest)
@@ -338,17 +346,20 @@ func TestCheckListConfidence(t *testing.T) {
 		t.Fatal("history must reflect newly completed results", got)
 	}
 
-	// Switch the last visit to N. The prediction still differs, and the
+	// Switch the last visit to N. Its high-scoring prediction is M. The
 	// previous M result stays in history but must not count towards N.
-	if _, err := s.store.db.ExecContext(context.Background(), "UPDATE check_members SET model='N' WHERE round_id=21 AND account_id=1"); err != nil {
+	if _, err := s.store.db.ExecContext(context.Background(), `
+		UPDATE check_members SET model='N' WHERE round_id=21 AND account_id=1;
+		UPDATE results SET data='{"fingerprint":{"verdict":"mismatch","leader":"M","analysis":{"probability":0.9,
+			"results":[{"model":"M","probability":0.9},{"model":"N","probability":0.1}]}}}' WHERE run_id='run21' AND account_id=1;`); err != nil {
 		t.Fatal(err)
 	}
-	newModel := checkConfidence{Rounds: 1, Passed: 1, Total: 1}
+	newModel := checkConfidence{Rounds: 1, Total: 1}
 	latest = read("")
 	if got := latest[0].ConfidenceByModel; got["N"][1] != newModel || got["M"][1].Rounds != 0 {
 		t.Fatal("latest card mixed models", got)
 	}
-	want = checkConfidence{Rounds: 19, Passed: 16, Total: 17}
+	want = checkConfidence{Rounds: 19, Passed: 16, Total: 19}
 	for _, query := range []string{"?group_id=1&date=2026-01-02", "?group_id=1&account_id=1"} {
 		g := read(query)[0]
 		if len(g.Rounds) != 20 || g.ConfidenceByModel["M"][1] != want || g.ConfidenceByModel["N"][1] != newModel {

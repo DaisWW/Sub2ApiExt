@@ -470,10 +470,10 @@ test('account cards show the same confidence as history without extra requests',
   const { panel, list, element } = setup(() => {
     calls++;
     if (calls === 1) return { groups: [{ ...group, rounds: [{ at, accounts: accounts.map((a) => ({ ...a, model: a.model || 'model-1' })) }],
-      confidence_by_model: { 'model-1': { 1: stats[1], 3: stats[3] }, 'model-2': { 2: stats[2] } } }] };
+      target_confidence_by_model: { 'model-1': { 1: stats[1], 3: stats[3] }, 'model-2': { 2: stats[2] } } }] };
     const rounds = Array.from({ length: 14 }, (_, i) => ({ at, accounts: [{ ...accounts[0],
       fingerprints: [{ ...fp, probability: i < 10 ? 0.8 : 0.75 }] }] }));
-    return { groups: [{ ...group, rounds, confidence_by_model: { 'model-1': { 1: stats[1] } } }] };
+    return { groups: [{ ...group, rounds, target_confidence_by_model: { 'model-1': { 1: stats[1] } } }] };
   });
   await panel.load();
   assert.equal(calls, 1);
@@ -487,7 +487,7 @@ test('account cards show the same confidence as history without extra requests',
   await list.trigger('click', selectRow('history'));
   assert.equal(calls, 2);
   for (const source of [cards[0], element('#checkContent').children[0].innerHTML]) {
-    assert.match(source, /第一候选置信度 &gt; 75% 的占比 <strong>71\.43%<\/strong>/);
+    assert.match(source, /目标模型置信度 &gt; 75% 的占比 <strong>71\.43%<\/strong>/);
     assert.match(source, />通过 10 次</);
     assert.match(source, />未通过 4 次</);
   }
@@ -496,7 +496,7 @@ test('account cards show the same confidence as history without extra requests',
 test('history uses its own current summary, independently of the card and legacy calculation', async () => {
   const { panel, list, element } = setup((path) => ({
     groups: [{ ...group, rounds: [{ at, accounts: [accounts[0]] }],
-      confidence_by_model: { 'model-1': { 1: { rounds: 1, passed: path.includes('account_id') ? 0 : 1, total: 1 } } } }]
+      target_confidence_by_model: { 'model-1': { 1: { rounds: 1, passed: path.includes('account_id') ? 0 : 1, total: 1 } } } }]
   }));
   await panel.load();
   assert.match(list.innerHTML, /<strong>100\.00%<\/strong>/);
@@ -512,7 +512,7 @@ test('changing rounds switches the model summary while preserving the full accou
     { at, accounts: [{ ...accounts[0], model: 'new', fingerprints: [{ ...fp, probability: 0.5 }] }] },
     { at: older, accounts: [{ ...accounts[0], model: 'old' }] }
   ];
-  const data = { ...group, rounds, confidence_by_model: {
+  const data = { ...group, rounds, target_confidence_by_model: {
     new: { 1: { rounds: 1, passed: 0, total: 1 } },
     old: { 1: { rounds: 1, passed: 1, total: 1 } }
   } };
@@ -528,34 +528,41 @@ test('changing rounds switches the model summary while preserving the full accou
   assert.equal(history.match(/<li data-index=/g).length, 2);
 });
 
-test('account-wide legacy totals never appear as a model score', async () => {
-  const rounds = [{ at, accounts: [accounts[0]] }, { at, accounts: [
+test('legacy account and first-candidate totals never appear as target scores', async () => {
+  const mismatch = { ...fp, verdict: 'mismatch', probability: 0.99, target_model: 'model-1', target_probability: 0.01 };
+  const rounds = [{ at, accounts: [{ ...accounts[0], fingerprints: [mismatch] }] }, { at, accounts: [
     { ...accounts[0], model: 'other', fingerprints: [{ ...fp, probability: 0.4 }] }
   ] }];
   const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds,
+    confidence_by_model: { 'model-1': { 1: { rounds: 1, passed: 1, total: 1 } } },
     confidence_by_account: { 1: { rounds: 2, passed: 1, total: 2 } } }] }));
   await panel.load();
   assert.doesNotMatch(list.innerHTML, /check-confidence/);
   await list.trigger('click', selectRow('history'));
   const history = element('#checkContent').children[0].innerHTML;
-  assert.match(history, /<strong>100\.00%<\/strong>/);
+  assert.match(history, /目标模型置信度 &gt; 75% 的占比 <strong>0\.00%<\/strong>/);
   assert.match(history, /model-1 · 1 次检测/);
+  assert.match(history, /目标模型.*model-1<\/span><b>1\.00%/);
+  assert.match(history, /第一候选.*<b>99\.00%/);
 });
 
-test('legacy history counts completed fingerprint scores strictly above 75% independently of the verdict', async () => {
+test('legacy history counts only valid target scores strictly above 75%', async () => {
+  const other = { ...fp, verdict: 'mismatch', probability: 0.99 };
   const rounds = [
-    { fingerprints: [{ ...fp, probability: 0.75 }, { ...fp, probability: 0.75001, verdict: 'mismatch' }] },
-    { fingerprints: [{ ...fp, probability: 0 }, { ...fp, probability: 1, attempts: [firstAttempt, firstAttempt] }] },
-    { fingerprints: [fp, { ...fp, probability: 0.4 }, { ...fp, probability: 0.2 }] },
-    { fingerprints: [{ ...fp, status: 'failed' }, { ...fp, status: 'waiting_retry' }, { ...fp, verdict: 'abnormal' }, { ...fp, probability: null }] },
+    { fingerprints: [{ ...fp, probability: 0.75 }, { ...fp, probability: 0.75001 }] },
+    { fingerprints: [{ ...other, target_model: 'alias', target_probability: 0 }, { ...fp, probability: 1, attempts: [firstAttempt, firstAttempt] }] },
+    { fingerprints: [fp, { ...other, ranking: [{ name: 'model-1', probability: 0.01 }] }, { ...fp, verdict: 'low', leader: 'model-1', probability: 0.6 }] },
+    { fingerprints: [other, { ...other, leader: 'model-1', ranking: [{ name: 'model-1', probability: 0.99 }] },
+      { ...other, verdict: 'unknown' }, { ...fp, status: 'failed' }, { ...fp, status: 'waiting_retry' },
+      { ...fp, verdict: 'abnormal' }, { ...fp, probability: null }] },
     { skipped: '限流', fingerprints: [fp] },
     { questions: [html] }
-  ].map((a) => ({ at, accounts: [{ account_id: 1, ...a }] }));
+  ].map((a) => ({ at, accounts: [{ account_id: 1, model: 'model-1', ...a }] }));
   const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds }] }));
   await panel.load();
   await list.trigger('click', selectRow('history'));
   const source = element('#checkContent').children[0].innerHTML;
-  assert.match(source, /第一候选置信度 &gt; 75% 的占比 <strong>42\.86%<\/strong>/);
+  assert.match(source, /目标模型置信度 &gt; 75% 的占比 <strong>42\.86%<\/strong>/);
   assert.match(source, />通过 3 次</);
   assert.match(source, />未通过 4 次</);
 });
@@ -571,7 +578,7 @@ test('history distinguishes missing confidence from zero percent passing', async
     assert.match(source, />通过 0 次</);
     assert.ok(source.includes(`未通过 ${rate === '—' ? 0 : 1} 次`));
     element('#closeCheck').onclick();
-    member.fingerprints[0].probability = 0.75;
+    member.fingerprints[0] = { ...fp, probability: 0.75 };
   }
 });
 

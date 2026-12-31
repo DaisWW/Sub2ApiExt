@@ -21,7 +21,7 @@ type checkGroup struct {
 	Next              *time.Time                           `json:"next_at,omitempty"`
 	QuestionError     string                               `json:"question_error,omitempty"`
 	Rounds            []checkRound                         `json:"rounds"`
-	ConfidenceByModel map[string]map[int64]checkConfidence `json:"confidence_by_model,omitempty"`
+	ConfidenceByModel map[string]map[int64]checkConfidence `json:"target_confidence_by_model,omitempty"`
 }
 type checkRound struct {
 	At       time.Time      `json:"at"`
@@ -136,13 +136,22 @@ const previousCheckID = `CASE WHEN EXISTS(SELECT 1 FROM check_items t JOIN resul
         WHERE h.group_id=p.group_id AND h.id<>c.id AND a.account_id=m.account_id
         AND a.skipped='' ORDER BY h.at DESC,h.id DESC LIMIT 1) END`
 
-// Partition the account window by the scheduled request model, independently
-// of which model the fingerprint predicted.
+// Group by the scheduled model. Only a match guarantees that the leader's
+// probability belongs to the target. Otherwise look it up as in readFingerprint.
 const checkConfidenceSQL = `pairs AS (SELECT DISTINCT group_id,account_id FROM visible),
         scores AS MATERIALIZED (
           SELECT p.group_id,p.account_id,m.model,m.round_id,t.run_id,
-            CASE WHEN json_extract(y.data,'$.fingerprint.verdict') IS NOT 'abnormal'
-              THEN json_extract(y.data,'$.fingerprint.analysis.probability') END AS score
+            CASE WHEN json_extract(y.data,'$.fingerprint.verdict')='match'
+              THEN json_extract(y.data,'$.fingerprint.analysis.probability')
+              WHEN json_extract(y.data,'$.fingerprint.verdict') IN ('low','mismatch')
+                AND json_extract(y.data,'$.fingerprint.analysis.probability') IS NOT NULL
+              THEN (SELECT json_extract(c.value,'$.probability')
+                    FROM (SELECT COALESCE(NULLIF(json_extract(y.data,'$.fingerprint.reference_model'),''),
+                              NULLIF(json_extract(y.data,'$.model'),''),m.model) AS target)
+                    CROSS JOIN json_each(y.data,'$.fingerprint.analysis.results') c
+                    WHERE json_extract(c.value,'$.model')=target
+                    LIMIT 1)
+            END AS score
           -- Keep pairs outermost so SQLite looks up only the 20 selected visits per account.
           FROM pairs p CROSS JOIN check_members m ON m.account_id=p.account_id AND m.round_id IN (` + recentCheckVisits + `)
           LEFT JOIN check_items t ON t.round_id=m.round_id AND t.account_id=m.account_id AND t.position=0 AND m.skipped=''
