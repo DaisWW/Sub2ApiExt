@@ -36,7 +36,7 @@ function questionsOf(account) {
 
 function questionState(q) {
   const usable = q.format === 'html' ? q.preview_id : q.characters > 0 && (q.format === 'text' || q.json_valid);
-  return resultState(q, usable);
+  return resultState(q, usable && (q.trial || q.correct !== false));
 }
 
 function accountSummary(account) {
@@ -148,6 +148,7 @@ function questionResult(q, index, inline = false) {
       label = !q.preview_id ? '无预览' : inline ? thumbnail(q, index) : previewLink(index);
     } else {
       label = q.characters ? `${esc(q.characters)} 字符` : '无正文 · 0 字符';
+      if (typeof q.correct === 'boolean') label = (q.correct ? '答对' : '答错') + ' · ' + label;
       if (q.format === 'json') label += q.json_valid ? ' · JSON 可解析' : ' · JSON 无法解析';
     }
     const retry = retryLabel(q);
@@ -158,7 +159,9 @@ function questionResult(q, index, inline = false) {
 
 function questionSummary({ questions, completed }) {
   if (questions.length === 1) return `${esc(questions[0].name)}<br>${questionResult(questions[0], 0, true)}`;
-  const summary = `已完成 ${completed}/${questions.length} 题${retryNotes(questions)}`;
+  const graded = questions.filter((q) => !q.trial && q.status === 'completed' && typeof q.correct === 'boolean');
+  const score = graded.length ? ` · 首答正确 ${graded.filter((q) => q.correct).length}/${graded.length}` : '';
+  const summary = `已完成 ${completed}/${questions.length} 题${score}${retryNotes(questions)}`;
   const first = questions.findIndex(canPreview);
   if (first < 0) return summary;
   const links = questions.map((q, i) => canPreview(q) ? previewLink(i, q.name) : '').join('');

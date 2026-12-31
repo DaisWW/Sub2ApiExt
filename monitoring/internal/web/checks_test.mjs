@@ -521,3 +521,18 @@ test('a late history response cannot replace a reopened dialog', async () => {
   await pending;
   assert.match(element('#checkContent').innerHTML, /有效样本 3\/3/);
 });
+
+test('automatic scoring counts primary answers only and keeps comparison errors separate', async () => {
+  const text = { name: '计数', format: 'text', status: 'completed', characters: 2 };
+  const accounts = [
+    { account_id: 1, questions: [{ ...text, correct: true }, { ...text, trial: 'low', correct: false }, { ...text, trial: '2', correct: true }] },
+    { account_id: 2, questions: [{ ...text, correct: false }, text] }
+  ];
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts }] }] }));
+  await panel.load();
+  assert.match(list.innerHTML, /首答正确 1\/1/);
+  assert.match(list.innerHTML, /首答正确 0\/1/);
+  assert.match(list.innerHTML, /待复核 1/);
+  list.trigger('click', selectRow('detail'));
+  assert.match(element('#checkContent').innerHTML, /答错 · 2 字符/);
+});
