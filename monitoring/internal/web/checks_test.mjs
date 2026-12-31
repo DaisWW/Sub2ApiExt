@@ -381,6 +381,71 @@ test('waiting and retrying checks stay active and previous results stay separate
   assert.match(list.innerHTML, /没有符合筛选条件/);
 });
 
+test('pending HTML shows the expired preview with its own time until the current result arrives', async () => {
+  const previous = { ...accounts[0], at: '2026-12-29T23:00:00Z' };
+  const pending = { name: html.name, format: 'html', status: 'queued' };
+  const member = { ...accounts[0], previous, questions: [pending] };
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: [member] }] }] }));
+  for (const [status, label] of [['queued', '排队中'], ['running', '执行中'], ['waiting_retry', '等待重试']]) {
+    pending.status = status;
+    await panel.load({ silent: true });
+    assert.ok(list.innerHTML.includes(label));
+    assert.match(list.innerHTML, /已结束 0\/1/);
+    assert.match(list.innerHTML, /题目完成 0\/1/);
+    assert.match(list.innerHTML, /data-preview="61"/);
+    assert.match(list.innerHTML, /上轮 .*07:00 · 已过期/);
+    assert.doesNotMatch(list.innerHTML, /<svg>|<iframe/);
+  }
+  list.trigger('click', selectRow('previous-preview'));
+  const frame = element('#checkContent').children[0];
+  assert.equal(frame.src, '/api/v1/monitor/checks/preview/61');
+  assert.equal(frame.sandbox, 'allow-scripts');
+  assert.match(element('#checkTitle').textContent, /上轮预览 · 已过期/);
+  assert.match(element('#checkTime').textContent, /07:00 · model-1/);
+  element('#closeCheck').onclick();
+  member.questions = [{ ...html, preview_id: 82 }];
+  await panel.load({ silent: true });
+  assert.match(list.innerHTML, /题目完成 1\/1/);
+  assert.match(list.innerHTML, /data-preview="82"/);
+  assert.doesNotMatch(list.innerHTML, /已过期|data-preview="61"/);
+  list.trigger('click', selectRow('preview'));
+  assert.equal(element('#checkContent').children[0].src, '/api/v1/monitor/checks/preview/82');
+  assert.doesNotMatch(element('#checkTitle').textContent, /已过期/);
+  assert.match(element('#checkTime').textContent, /08:00/);
+});
+
+test('an expired preview follows the pending HTML question across reordering and never displaces a current preview', async () => {
+  const pending = { name: html.name, format: 'html', status: 'running' };
+  const other = { ...html, name: '钟表', preview_id: 88 };
+  const previous = { at: '2026-12-29T23:00:00Z', model: 'model-1', questions: [other, html] };
+  const member = { ...accounts[0], previous, questions: [pending, { name: '摘要', format: 'text', status: 'queued' }] };
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: [member] }] }] }));
+  await panel.load();
+  assert.match(list.innerHTML, /已完成 0\/2 题/);
+  assert.match(list.innerHTML, /data-action="previous-preview" data-index="1"/);
+  assert.match(list.innerHTML, /风车 &lt;svg&gt;/);
+  assert.doesNotMatch(list.innerHTML, /data-preview="88"/);
+  list.trigger('click', selectRow('previous-preview', '1'));
+  assert.equal(element('#checkContent').children[0].src, '/api/v1/monitor/checks/preview/61');
+  element('#closeCheck').onclick();
+  member.questions.push({ ...other, preview_id: 92 });
+  await panel.load();
+  assert.match(list.innerHTML, /data-preview="92"/);
+  assert.doesNotMatch(list.innerHTML, /已过期|data-preview="61"/);
+  for (const change of [
+    { model: 'model-2' }, { previous: undefined }, { previous: { ...previous, questions: [other] } },
+    { previous: { ...previous, questions: [{ ...html, preview_id: 0 }] } },
+    { previous: { ...previous, questions: [html, { ...html, preview_id: 91 }] } },
+    { questions: [pending, { ...pending }] },
+    { questions: [{ ...pending, format: 'text' }] }, { questions: [{ ...pending, status: 'failed' }] },
+    { questions: [{ ...pending, status: 'completed' }] }
+  ]) {
+    Object.assign(member, { model: 'model-1', previous, questions: [pending] }, change);
+    await panel.load();
+    assert.doesNotMatch(list.innerHTML, /已过期|data-preview=/);
+  }
+});
+
 test('history summarizes retries once and keeps individual attempts in the selected details', async () => {
   const last = { at: '2026-12-30T00:02:21Z', status: 'completed', duration_ms: 50 };
   const member = { ...accounts[0],

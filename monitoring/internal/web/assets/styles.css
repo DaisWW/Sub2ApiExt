@@ -435,6 +435,7 @@ td { color: var(--soft); }
 .check-thumb { position: relative; width: 100%; aspect-ratio: 8 / 5; margin-top: 6px; overflow: hidden; border-radius: 7px; background: var(--surface-raised); }
 /* Render at a desktop viewport before scaling fixed-size and responsive artwork together. */
 .check-thumb iframe { display: block; width: 400%; height: 400%; transform: scale(.25); transform-origin: top left; border: 0; background: white; pointer-events: none; }
+.check-expired { position: absolute; bottom: 6px; left: 7px; padding: 2px 7px; border-radius: 5px; background: var(--amber-quiet); color: var(--amber); font-size: 12px; font-weight: 600; pointer-events: none; }
 .check-thumb button { position: absolute; inset: 0; display: flex; align-items: flex-end; justify-content: flex-end; padding: 8px 10px; border: 0; color: white; font-size: 12px; background: linear-gradient(transparent 74%, #08131fc9); cursor: zoom-in; }
 .check-thumb button:focus-visible, .check-thumb button:hover { outline: 2px solid var(--blue); outline-offset: -2px; border-radius: inherit; }
 .check-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; color: var(--soft); font-size: 13px; }

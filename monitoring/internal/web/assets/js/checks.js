@@ -145,10 +145,37 @@ function previewLink(index, label = '查看预览') {
   return `<button class="check-link" data-action="preview" data-index="${index}">${esc(label)}</button>`;
 }
 
-function thumbnail(q, index) {
+function thumbnail(q, index, previousAt) {
+  const expired = previousAt ? `上轮 ${time(previousAt)} · 已过期` : '';
+  const label = `放大预览 · ${esc(q.name)}` + (expired ? ' · ' + expired : '');
   return `<div class="check-thumb" data-preview="${Number(q.preview_id)}">
-    <button data-action="preview" data-index="${index}" aria-label="放大预览 · ${esc(q.name)}">放大 ↗</button>
+    <button data-action="${expired ? 'previous-preview' : 'preview'}" data-index="${index}" aria-label="${label}">放大 ↗</button>
+    ${expired ? `<span class="check-expired">${expired}</span>` : ''}
   </div>`;
+}
+
+// Only titles are public. A duplicate title cannot identify the same question across rounds.
+function uniqueHTML(questions) {
+  const byName = new Map();
+  for (const q of questions) {
+    if (q.format === 'html') byName.set(q.name, byName.has(q.name) ? null : q);
+  }
+  return byName;
+}
+
+function previousThumbnail({ account, questions, questionsState }) {
+  const { previous, model } = account;
+  if (questionsState !== 'active' || !previous || previous.model !== model) return '';
+  const last = questionsOf(previous);
+  const previews = uniqueHTML(last);
+  for (const q of uniqueHTML(questions).values()) {
+    if (!q || questionState(q) !== 'active') continue;
+    const old = previews.get(q.name);
+    if (old && canPreview(old)) {
+      return (questions.length > 1 ? `<br>${esc(q.name)}` : '') + thumbnail(old, last.indexOf(old), previous.at);
+    }
+  }
+  return '';
 }
 
 function questionResult(q, index, inline = false) {
@@ -167,8 +194,13 @@ function questionResult(q, index, inline = false) {
   return label + (q.mark ? `<small>${esc(marks[q.mark])}</small>` : '');
 }
 
-function questionSummary({ questions, completed }) {
-  if (questions.length === 1) return `${esc(questions[0].name)}<br>${questionResult(questions[0], 0, true)}`;
+function questionSummary(result) {
+  const { questions, completed } = result;
+  if (questions.length === 1) {
+    const q = questions[0];
+    const previous = previousThumbnail(result);
+    return esc(q.name) + (previous ? ' · ' : '<br>') + questionResult(q, 0, true) + previous;
+  }
   let graded = 0, correct = 0;
   let preview = '', links = '';
   for (const [i, q] of questions.entries()) {
@@ -183,7 +215,7 @@ function questionSummary({ questions, completed }) {
   }
   const score = graded ? ` · 首答正确 ${correct}/${graded}` : '';
   const summary = `已完成 ${completed}/${questions.length} 题${score}${retryNotes(questions)}`;
-  return preview ? `${summary}<br>${links}${preview}` : summary;
+  return preview ? `${summary}<br>${links}${preview}` : summary + previousThumbnail(result);
 }
 
 function resultBlock(summary, stats) {
@@ -324,6 +356,10 @@ export class ChecksPanel {
       const round = this.#round(group);
       const account = round.accounts.find((a) => String(a.account_id) === target.closest('[data-account]').dataset.account);
       if (target.dataset.action === 'history') return showHistory(group.group_id, account);
+      if (target.dataset.action === 'previous-preview') {
+        const previous = account.previous;
+        return showPreview(previous.at, account, questionsOf(previous)[target.dataset.index], null, '上轮预览 · 已过期');
+      }
       if (target.dataset.action === 'preview') showPreview(round.at, account, questionsOf(account)[target.dataset.index]);
       else showDetail(round.at, account, { groupID: group.group_id });
     });
@@ -440,8 +476,8 @@ function watchThumbnails(root) {
   root.querySelectorAll('.check-thumb').forEach((thumb) => thumbnailObserver.observe(thumb));
 }
 
-function showPreview(at, a, q, onBack) {
-  const content = openDialog(at, a, q.name + ' · 预览', onBack);
+function showPreview(at, a, q, onBack, label = '预览') {
+  const content = openDialog(at, a, q.name + ' · ' + label, onBack);
   content.replaceChildren(previewFrame(q.preview_id, $('#checkTitle').textContent));
 }
 
