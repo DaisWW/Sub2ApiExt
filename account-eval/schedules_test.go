@@ -310,32 +310,50 @@ func TestCheckListConfidence(t *testing.T) {
 	if len(latest) != 2 || len(latest[0].Rounds) != 1 || len(latest[1].Rounds) != 1 {
 		t.Fatal("expected one latest round per group", latest)
 	}
-	if got := latest[0].Confidence; len(got) != 2 || got[1] != want || got[2] != (checkConfidence{Rounds: 1}) {
+	if got := latest[0].ConfidenceByModel["M"]; len(got) != 2 || got[1] != want || got[2] != (checkConfidence{Rounds: 1}) {
 		t.Fatal("wrong confidence by account", got)
 	}
-	if other := latest[1].Confidence[1]; other != (checkConfidence{Rounds: 1, Total: 1}) {
+	if other := latest[1].ConfidenceByModel["M"][1]; other != (checkConfidence{Rounds: 1, Total: 1}) {
 		t.Fatal("same account in other group", other)
 	}
 	dated := read("?group_id=1&date=2026-01-02")[0]
-	if len(dated.Rounds) != 20 || len(dated.Confidence) != 2 || dated.Confidence[1] != want {
-		t.Fatal("expected one recent summary per account across dated rounds", dated.Confidence)
+	if len(dated.Rounds) != 20 || len(dated.ConfidenceByModel["M"]) != 2 || dated.ConfidenceByModel["M"][1] != want {
+		t.Fatal("expected one recent summary per account across dated rounds", dated.ConfidenceByModel["M"])
 	}
 	older := read("?date=2026-01-01")
-	if len(older[0].Rounds) != 1 || len(older[0].Confidence) != 1 || older[0].Confidence[1] != want ||
-		len(older[1].Rounds) != 0 || len(older[1].Confidence) != 0 {
+	if len(older[0].Rounds) != 1 || len(older[0].ConfidenceByModel["M"]) != 1 || older[0].ConfidenceByModel["M"][1] != want ||
+		len(older[1].Rounds) != 0 || len(older[1].ConfidenceByModel["M"]) != 0 {
 		t.Fatal("old dates must use the latest window for visible accounts only", older)
 	}
 	history := read("?group_id=1&account_id=1")[0]
-	if len(history.Rounds) != 20 || len(history.Confidence) != 1 || history.Confidence[1] != want {
-		t.Fatal("history must use the same window and exclude other accounts", history.Confidence)
+	if len(history.Rounds) != 20 || len(history.ConfidenceByModel["M"]) != 1 || history.ConfidenceByModel["M"][1] != want {
+		t.Fatal("history must use the same window and exclude other accounts", history.ConfidenceByModel["M"])
 	}
 	if _, err := s.store.db.ExecContext(context.Background(), "UPDATE results SET status='completed' WHERE run_id='run21' AND account_id=1"); err != nil {
 		t.Fatal(err)
 	}
 	want.Passed++
 	want.Total++
-	if got := read("?group_id=1&account_id=1")[0].Confidence[1]; got != want {
+	if got := read("?group_id=1&account_id=1")[0].ConfidenceByModel["M"][1]; got != want {
 		t.Fatal("history must reflect newly completed results", got)
+	}
+
+	// Switch the last visit to N. The prediction still differs, and the
+	// previous M result stays in history but must not count towards N.
+	if _, err := s.store.db.ExecContext(context.Background(), "UPDATE check_members SET model='N' WHERE round_id=21 AND account_id=1"); err != nil {
+		t.Fatal(err)
+	}
+	newModel := checkConfidence{Rounds: 1, Passed: 1, Total: 1}
+	latest = read("")
+	if got := latest[0].ConfidenceByModel; got["N"][1] != newModel || got["M"][1].Rounds != 0 {
+		t.Fatal("latest card mixed models", got)
+	}
+	want = checkConfidence{Rounds: 19, Passed: 16, Total: 17}
+	for _, query := range []string{"?group_id=1&date=2026-01-02", "?group_id=1&account_id=1"} {
+		g := read(query)[0]
+		if len(g.Rounds) != 20 || g.ConfidenceByModel["M"][1] != want || g.ConfidenceByModel["N"][1] != newModel {
+			t.Fatal("expected separate models in the same 20 visits", query, g.ConfidenceByModel)
+		}
 	}
 }
 

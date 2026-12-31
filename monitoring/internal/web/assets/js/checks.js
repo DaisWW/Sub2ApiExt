@@ -185,9 +185,12 @@ function questionSummary({ questions, completed }) {
   return preview ? `${summary}<br>${links}${preview}` : summary;
 }
 
-function resultBlock(summary) {
+function resultBlock(summary, stats) {
   const { account: a, fpState, questionsState, matches, different, elapsed, questions } = summary;
-  if (a.skipped) return `<p class="check-note">已跳过 · ${esc(a.skipped)}</p>`;
+  if (a.skipped) {
+    const note = `<p class="check-note">已跳过 · ${esc(a.skipped)}</p>`;
+    return stats ? `${note}${confidenceSummary(stats, a.model)}` : note;
+  }
   const fps = a.fingerprints || [];
   let facts = `<dt>请求模型</dt><dd>${esc(a.model || '—')}</dd>`;
   if (fps.length === 1) {
@@ -197,10 +200,13 @@ function resultBlock(summary) {
       <dt>置信度</dt><dd>详情中分轮查看</dd>`;
   }
   return `<div class="check-body">
-    <dl class="check-facts">
-      ${facts}
-      <dt>累计耗时</dt><dd>${elapsed ? formatMs(elapsed) : '—'}</dd>
-    </dl>
+    <div>
+      <dl class="check-facts">
+        ${facts}
+        <dt>累计耗时</dt><dd>${elapsed ? formatMs(elapsed) : '—'}</dd>
+      </dl>
+      ${stats ? confidenceSummary(stats) : ''}
+    </div>
     ${questions.length ? `<div class="check-question check-${questionsState}">${questionSummary(summary)}</div>` : ''}
   </div>`;
 }
@@ -212,8 +218,7 @@ function accountCard(summary, stats) {
       <strong>${esc(a.name)} <span>#${esc(a.account_id)}</span></strong>
       <div><button class="check-link" data-action="detail">详情</button> <button class="check-link" data-action="history">历史</button></div>
     </div>
-    ${resultBlock(summary)}${reference(a)}
-    ${stats ? confidenceSummary(stats) : ''}
+    ${resultBlock(summary, stats)}${reference(a)}
   </li>`;
 }
 
@@ -254,7 +259,7 @@ function renderGroup(g, round, open, model, status) {
     questions += summary.questions.length;
     completed += summary.completed;
     if ((!model || model === a.model) && (!status || status === summary.state)) {
-      rows.push(accountCard(summary, g.confidence_by_account?.[a.account_id]));
+      rows.push(accountCard(summary, modelConfidence(g, a)));
     }
   }
   const { review, failed, skipped } = counts;
@@ -450,10 +455,16 @@ function showDetail(at, a, { groupID, back }) {
   };
 }
 
-// Older evaluators return individual history results without a summary.
-function legacyConfidence(history) {
-  let passed = 0, total = 0;
+function modelConfidence(group, account) {
+  return group.confidence_by_model?.[account.model]?.[account.account_id];
+}
+
+// Older account-wide summaries can mix models. Recount the selected model from history.
+function legacyConfidence(history, model) {
+  let rounds = 0, passed = 0, total = 0;
   for (const { accounts: [account] } of history) {
+    if (account.model !== model) continue;
+    rounds++;
     if (account.skipped) continue;
     for (const { status, verdict, probability } of account.fingerprints || []) {
       if (status !== 'completed' || verdict === 'abnormal' || !Number.isFinite(probability) || probability < 0 || probability > 1) continue;
@@ -461,13 +472,14 @@ function legacyConfidence(history) {
       if (probability > confidenceThreshold) passed++;
     }
   }
-  return { passed, total };
+  return { rounds, passed, total };
 }
 
-function confidenceSummary({ rounds, passed, total }) {
-  const scope = rounds ? `<span class="check-scope">最近 ${esc(rounds)} 次检测</span>` : '';
+function confidenceSummary({ rounds, passed, total }, model) {
+  const scope = model ? `${esc(model)} · ${esc(rounds)} 次检测` : `同模型 ${esc(rounds)} 次`;
   return `<div class="check-confidence">
-    <span>${scope}第一候选置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
+    <span>第一候选置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
+    <span class="check-scope">${scope}</span>
     <span class="check-complete">通过 ${esc(passed)} 次</span>
     <span class="check-review">未通过 ${total - passed} 次</span>
   </div>`;
@@ -497,10 +509,10 @@ function selectedPreview(account, { action, index }) {
 
 function renderHistory(list, group, a) {
   const history = group.rounds;
-  const { passed, total } = group.confidence_by_account?.[a.account_id] ?? legacyConfidence(history);
+  const stats = modelConfidence(group, a) ?? legacyConfidence(history, a.model);
   const caption = `北京时间 · 最近 ${history.length} 次检测`;
   $('#checkTime').textContent = caption;
-  list.innerHTML = confidenceSummary({ passed, total }) + historyList(history);
+  list.innerHTML = confidenceSummary(stats, a.model) + historyList(history);
   watchThumbnails(list);
   list.onclick = ({ target }) => {
     const card = target.closest('li[data-index]');

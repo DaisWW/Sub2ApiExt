@@ -12,16 +12,16 @@ import (
 // These are the only fields shared with the unauthenticated monitoring panel.
 // Never serialize Run, Result, account metadata or the saved plan here.
 type checkGroup struct {
-	ID            int64                     `json:"group_id"`
-	Name          string                    `json:"name"`
-	Enabled       bool                      `json:"enabled"`
-	Start         string                    `json:"start"`
-	End           string                    `json:"end"`
-	Interval      int                       `json:"interval_minutes"`
-	Next          *time.Time                `json:"next_at,omitempty"`
-	QuestionError string                    `json:"question_error,omitempty"`
-	Rounds        []checkRound              `json:"rounds"`
-	Confidence    map[int64]checkConfidence `json:"confidence_by_account,omitempty"`
+	ID                int64                                `json:"group_id"`
+	Name              string                               `json:"name"`
+	Enabled           bool                                 `json:"enabled"`
+	Start             string                               `json:"start"`
+	End               string                               `json:"end"`
+	Interval          int                                  `json:"interval_minutes"`
+	Next              *time.Time                           `json:"next_at,omitempty"`
+	QuestionError     string                               `json:"question_error,omitempty"`
+	Rounds            []checkRound                         `json:"rounds"`
+	ConfidenceByModel map[string]map[int64]checkConfidence `json:"confidence_by_model,omitempty"`
 }
 type checkRound struct {
 	At       time.Time      `json:"at"`
@@ -136,9 +136,11 @@ const previousCheckID = `CASE WHEN EXISTS(SELECT 1 FROM check_items t JOIN resul
         WHERE h.group_id=p.group_id AND h.id<>c.id AND a.account_id=m.account_id
         AND a.skipped='' ORDER BY h.at DESC,h.id DESC LIMIT 1) END`
 
+// Partition the account window by the scheduled request model, independently
+// of which model the fingerprint predicted.
 const checkConfidenceSQL = `pairs AS (SELECT DISTINCT group_id,account_id FROM visible),
         scores AS MATERIALIZED (
-          SELECT p.group_id,p.account_id,m.round_id,t.run_id,
+          SELECT p.group_id,p.account_id,m.model,m.round_id,t.run_id,
             CASE WHEN json_extract(y.data,'$.fingerprint.verdict') IS NOT 'abnormal'
               THEN json_extract(y.data,'$.fingerprint.analysis.probability') END AS score
           -- Keep pairs outermost so SQLite looks up only the 20 selected visits per account.
@@ -146,10 +148,10 @@ const checkConfidenceSQL = `pairs AS (SELECT DISTINCT group_id,account_id FROM v
           LEFT JOIN check_items t ON t.round_id=m.round_id AND t.account_id=m.account_id AND t.position=0 AND m.skipped=''
           LEFT JOIN results y ON y.run_id=t.run_id AND y.account_id=t.account_id AND y.status='completed'),
         confidence AS (
-          SELECT group_id,account_id,COUNT(DISTINCT round_id) AS rounds,
+          SELECT group_id,account_id,model,COUNT(DISTINCT round_id) AS rounds,
             COUNT(*) FILTER (WHERE score>0.75 AND score<=1) AS passed,
             COUNT(*) FILTER (WHERE score BETWEEN 0 AND 1) AS total
-          FROM scores GROUP BY group_id,account_id HAVING COUNT(run_id)>0)`
+          FROM scores GROUP BY group_id,account_id,model HAVING COUNT(run_id)>0)`
 
 func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, error) {
 	args := []any{f.groupID, f.accountID}
@@ -198,7 +200,7 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         FROM plans p LEFT JOIN visible c ON c.group_id=p.group_id
         LEFT JOIN check_members m ON m.account_id=c.account_id AND m.round_id IN (c.id,c.previous_id)
         LEFT JOIN check_rounds ref ON ref.id=m.round_id AND ref.id=c.previous_id
-        LEFT JOIN confidence k ON k.group_id=p.group_id AND k.account_id=m.account_id
+        LEFT JOIN confidence k ON k.group_id=p.group_id AND k.account_id=m.account_id AND k.model=m.model
         LEFT JOIN check_items i ON i.round_id=m.round_id AND i.account_id=m.account_id
         LEFT JOIN runs b ON i.format='bundle' AND b.id=i.run_id
         LEFT JOIN results x ON x.account_id=i.account_id AND x.run_id=i.run_id
@@ -238,7 +240,7 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 				return nil, err
 			}
 			groups = append(groups, checkGroup{ID: groupID, Name: name, Enabled: p.Enabled, Start: p.Start, End: p.End, Interval: p.Interval,
-				Rounds: []checkRound{}, Confidence: make(map[int64]checkConfidence)})
+				Rounds: []checkRound{}, ConfidenceByModel: make(map[string]map[int64]checkConfidence)})
 			g = &groups[len(groups)-1]
 			if missing {
 				g.QuestionError = errMissingQuestion.Error()
@@ -257,7 +259,10 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 		}
 		if account == nil || account.ID != member.ID {
 			if confidence.Rounds > 0 {
-				g.Confidence[member.ID] = confidence
+				if g.ConfidenceByModel[member.Model] == nil {
+					g.ConfidenceByModel[member.Model] = make(map[int64]checkConfidence)
+				}
+				g.ConfidenceByModel[member.Model][member.ID] = confidence
 			}
 			round.Accounts = append(round.Accounts, member)
 			account = &round.Accounts[len(round.Accounts)-1]

@@ -469,15 +469,18 @@ test('account cards show the same confidence as history without extra requests',
   };
   const { panel, list, element } = setup(() => {
     calls++;
-    if (calls === 1) return { groups: [{ ...group, confidence_by_account: stats }] };
+    if (calls === 1) return { groups: [{ ...group, rounds: [{ at, accounts: accounts.map((a) => ({ ...a, model: a.model || 'model-1' })) }],
+      confidence_by_model: { 'model-1': { 1: stats[1], 3: stats[3] }, 'model-2': { 2: stats[2] } } }] };
     const rounds = Array.from({ length: 14 }, (_, i) => ({ at, accounts: [{ ...accounts[0],
       fingerprints: [{ ...fp, probability: i < 10 ? 0.8 : 0.75 }] }] }));
-    return { groups: [{ ...group, rounds, confidence_by_account: { 1: stats[1] } }] };
+    return { groups: [{ ...group, rounds, confidence_by_model: { 'model-1': { 1: stats[1] } } }] };
   });
   await panel.load();
   assert.equal(calls, 1);
   const cards = list.innerHTML.split('<li data-account=').slice(1);
-  assert.match(cards[0], /最近 14 次检测/);
+  assert.match(cards[0], /<\/dl>\s*<div class="check-confidence">/);
+  assert.match(cards[0], /同模型 14 次/);
+  assert.equal(cards[0].match(/class="check-confidence"/g).length, 1);
   assert.match(cards[1], /<strong>0\.00%<\/strong>/);
   assert.match(cards[2], /<strong>—<\/strong>/);
   assert.doesNotMatch(cards[3], /check-confidence/);
@@ -493,14 +496,50 @@ test('account cards show the same confidence as history without extra requests',
 test('history uses its own current summary, independently of the card and legacy calculation', async () => {
   const { panel, list, element } = setup((path) => ({
     groups: [{ ...group, rounds: [{ at, accounts: [accounts[0]] }],
-      confidence_by_account: { 1: { rounds: 1, passed: path.includes('account_id') ? 0 : 1, total: 1 } } }]
+      confidence_by_model: { 'model-1': { 1: { rounds: 1, passed: path.includes('account_id') ? 0 : 1, total: 1 } } } }]
   }));
   await panel.load();
   assert.match(list.innerHTML, /<strong>100\.00%<\/strong>/);
   await list.trigger('click', selectRow('history'));
   const history = element('#checkContent').children[0].innerHTML;
   assert.match(history, /<strong>0\.00%<\/strong>/);
-  assert.doesNotMatch(history, /check-scope/);
+  assert.match(history, /model-1 · 1 次检测/);
+});
+
+test('changing rounds switches the model summary while preserving the full account history', async () => {
+  const older = '2026-12-29T23:00:00Z';
+  const rounds = [
+    { at, accounts: [{ ...accounts[0], model: 'new', fingerprints: [{ ...fp, probability: 0.5 }] }] },
+    { at: older, accounts: [{ ...accounts[0], model: 'old' }] }
+  ];
+  const data = { ...group, rounds, confidence_by_model: {
+    new: { 1: { rounds: 1, passed: 0, total: 1 } },
+    old: { 1: { rounds: 1, passed: 1, total: 1 } }
+  } };
+  const { panel, list, element } = setup(() => ({ groups: [data] }));
+  await panel.load();
+  assert.match(list.innerHTML, /<strong>0\.00%<\/strong>/);
+  list.trigger('change', { ...selectRow(), value: older });
+  assert.match(list.innerHTML, /<strong>100\.00%<\/strong>/);
+  await list.trigger('click', selectRow('history'));
+  const history = element('#checkContent').children[0].innerHTML;
+  assert.match(history, /<strong>100\.00%<\/strong>/);
+  assert.match(history, /old · 1 次检测/);
+  assert.equal(history.match(/<li data-index=/g).length, 2);
+});
+
+test('account-wide legacy totals never appear as a model score', async () => {
+  const rounds = [{ at, accounts: [accounts[0]] }, { at, accounts: [
+    { ...accounts[0], model: 'other', fingerprints: [{ ...fp, probability: 0.4 }] }
+  ] }];
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds,
+    confidence_by_account: { 1: { rounds: 2, passed: 1, total: 2 } } }] }));
+  await panel.load();
+  assert.doesNotMatch(list.innerHTML, /check-confidence/);
+  await list.trigger('click', selectRow('history'));
+  const history = element('#checkContent').children[0].innerHTML;
+  assert.match(history, /<strong>100\.00%<\/strong>/);
+  assert.match(history, /model-1 · 1 次检测/);
 });
 
 test('legacy history counts completed fingerprint scores strictly above 75% independently of the verdict', async () => {
