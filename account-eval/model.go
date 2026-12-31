@@ -12,6 +12,9 @@ import (
 
 type Question struct {
 	ID          string `json:"id,omitempty"`
+	Expected    string `json:"expected,omitempty"`
+	Benchmark   string `json:"benchmark,omitempty"`
+	Trial       string `json:"trial,omitempty"`
 	numberLimit int
 	tokenizer   bool
 	Name        string `json:"name"`
@@ -65,13 +68,15 @@ type CredentialAccount struct {
 const maxAccountConcurrency = 32
 
 type Settings struct {
-	Fingerprint *FingerprintOptions `json:"fingerprint,omitempty"`
-	Models      map[string]string   `json:"models"`
-	Protocols   map[string]string   `json:"protocols"`
-	Reasoning   string              `json:"reasoning"`
-	Concurrency int                 `json:"concurrency"`
-	Timeout     int                 `json:"timeout_seconds"`
-	MaxTokens   int                 `json:"max_tokens"`
+	METReference int64               `json:"met_reference_id,omitempty"`
+	SwapLow      string              `json:"swap_low,omitempty"`
+	Fingerprint  *FingerprintOptions `json:"fingerprint,omitempty"`
+	Models       map[string]string   `json:"models"`
+	Protocols    map[string]string   `json:"protocols"`
+	Reasoning    string              `json:"reasoning"`
+	Concurrency  int                 `json:"concurrency"`
+	Timeout      int                 `json:"timeout_seconds"`
+	MaxTokens    int                 `json:"max_tokens"`
 }
 
 type Run struct {
@@ -91,6 +96,11 @@ type Run struct {
 	Done        int                      `json:"done"`
 }
 
+// In mixed batches the original Dubias rounds always precede the selected questions.
+func (r *Run) isFingerprint(index int) bool {
+	return r.Settings.Fingerprint != nil && (index < len(r.Challenges) || index < r.Settings.Fingerprint.Rounds)
+}
+
 func (r *Run) prepareQueue() []Result {
 	r.Status = "queued"
 	r.CreatedAt = time.Now().UTC()
@@ -105,6 +115,7 @@ func (r *Run) prepareQueue() []Result {
 }
 
 type Result struct {
+	Correct      *bool `json:"correct,omitempty"`
 	issue        checkFailure
 	Attempts     []checkAttempt `json:"attempts,omitempty"`
 	RetryAtMS    int64          `json:"retry_at_ms,omitempty"`
@@ -149,17 +160,44 @@ func (s *Suite) validate() error {
 		if strings.TrimSpace(q.Name) == "" || strings.TrimSpace(q.Prompt) == "" || len(q.Prompt) > 200000 {
 			return fmt.Errorf("第 %d 题需填写名称和问题，问题最多 200KB", i+1)
 		}
+		q.Expected = strings.TrimSpace(q.Expected)
+		if q.Trial != "" || len(q.Expected) > 1024 || (q.Expected != "" && q.Format == "html") {
+			return fmt.Errorf("第 %d 题的自动判分设置无效", i+1)
+		}
+		switch q.Benchmark {
+		case "":
+		case "aime2025", "gpqa", "medqa", "scalr":
+			if q.Format != "text" || !validKey(q.Benchmark, q.Expected) {
+				return fmt.Errorf("第 %d 题的标准答案无效", i+1)
+			}
+		case "llmmap":
+			if q.Expected != "" || q.Format != "text" {
+				return fmt.Errorf("LLMmap 仅采集文本回答")
+			}
+		default:
+			return fmt.Errorf("第 %d 题的基准类型无效", i+1)
+		}
 		if q.Format != "html" && q.Format != "text" && q.Format != "json" {
 			return fmt.Errorf("第 %d 题的展示格式无效", i+1)
 		}
 	}
-	return nil
+	return validateLLMmap(s.Questions)
 }
 
 func (s Settings) validate(accounts []Account) error {
 	if s.Fingerprint != nil {
 		if err := s.Fingerprint.validate(); err != nil {
 			return err
+		}
+	}
+	if s.METReference < 0 {
+		return fmt.Errorf("请选择有效的 MET 对照账户")
+	}
+	if s.SwapLow != "" {
+		levels := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+		lower := slices.Index(levels, s.SwapLow)
+		if lower < 0 || lower >= slices.Index(levels, s.Reasoning) {
+			return fmt.Errorf("SWAP 对照等级必须低于所选推理强度")
 		}
 	}
 	if s.Concurrency < 1 || s.Concurrency > maxAccountConcurrency || s.Timeout < 5 || s.Timeout > 3600 || s.MaxTokens < 0 {
@@ -195,6 +233,14 @@ func (s Settings) validateAccount(a Account) error {
 	p := s.Protocols[a.Platform]
 	if p != "" && p != "auto" && p != "responses" && p != "chat" {
 		return fmt.Errorf("%s 的请求协议无效", a.Platform)
+	}
+	if s.SwapLow != "" {
+		if a.Platform != "openai" && a.Platform != "openai_compatible" {
+			return fmt.Errorf("账户 #%d 不支持 SWAP 推理强度对照", a.ID)
+		}
+		if levels := a.ModelMetadata[model].SupportedReasoningLevels; len(levels) > 0 && !slices.Contains(levels, s.SwapLow) {
+			return fmt.Errorf("账户 #%d 不支持 SWAP 对照等级 %s", a.ID, s.SwapLow)
+		}
 	}
 	if s.Reasoning != "" && (a.Platform == "openai" || a.Platform == "openai_compatible") {
 		info := a.ModelMetadata[model]

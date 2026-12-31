@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"slices"
@@ -25,6 +26,7 @@ type Schedule struct {
 	RetryDelay  *int     `json:"retry_delay_seconds,omitempty"`
 }
 
+var errMethods = errors.New("检测方法与所选题目或对照账户不兼容，请重新选择后保存")
 var errMissingQuestion = errors.New("计划中的题目已删除，请重新选择后保存")
 
 func (p Schedule) validate() error {
@@ -59,15 +61,11 @@ func (p Schedule) validate() error {
 	} else if len(p.QuestionIDs) == 0 {
 		return errors.New("请至少选择一项检测")
 	}
-	if len(p.QuestionIDs) > 100 {
-		return errors.New("每个计划最多选择 100 道题")
+	if err := validateSelection(p.QuestionIDs); err != nil {
+		return err
 	}
-	seen := make(map[string]bool, len(p.QuestionIDs))
-	for _, id := range p.QuestionIDs {
-		if !validID.MatchString(id) || seen[id] {
-			return errQuestionID
-		}
-		seen[id] = true
+	if (p.Settings.METReference != 0 || p.Settings.SwapLow != "") && len(p.QuestionIDs) == 0 {
+		return errors.New("请为对照方法选择题目")
 	}
 	return p.Settings.validate(nil)
 }
@@ -136,7 +134,7 @@ func (s *Server) saveSchedules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.saveSchedules(ctx, p, targets); err != nil {
-		if errors.Is(err, errScheduleGroup) || errors.Is(err, errMissingQuestion) {
+		if errors.Is(err, errScheduleGroup) || errors.Is(err, errMissingQuestion) || errors.Is(err, errMethods) {
 			bad(w, 400, err.Error())
 		} else {
 			bad(w, 500, "无法保存检测设置")
@@ -157,6 +155,19 @@ func (p Schedule) targets(ids []int64, groups []Group, accounts []Account) (map[
 		g := &groups[i]
 		if _, selected := targets[g.ID]; selected && (!p.Enabled || !g.Disabled) {
 			targets[g.ID] = &g.Name
+		}
+	}
+	if p.Settings.METReference != 0 && p.Enabled {
+		for group := range targets {
+			var members []Account
+			for _, a := range accounts {
+				if a.Unsupported == "" && slices.Contains(a.GroupIDs, group) {
+					members = append(members, a)
+				}
+			}
+			if err := p.Settings.validateReference(members); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if !p.Enabled {
@@ -200,7 +211,7 @@ func (s *Server) runSchedule(w http.ResponseWriter, r *http.Request) {
 	if op.Key != "" && (err == nil || errors.Is(err, errOperationExists)) && s.replayRun(w, r, op) {
 		return
 	}
-	if errors.Is(err, errMissingQuestion) {
+	if errors.Is(err, errMethods) || errors.Is(err, errMissingQuestion) {
 		bad(w, 409, err.Error())
 		return
 	}
@@ -281,6 +292,9 @@ type checkKey struct {
 	platform, model, protocol, reasoning, prompt, format string
 	timeout, maxTokens                                   int
 	fingerprint                                          FingerprintOptions
+	benchmark, expected, swap                            string
+	reference                                            int64
+	bundle                                               [32]byte
 }
 
 type checkBatches struct {
@@ -288,24 +302,32 @@ type checkBatches struct {
 	order []*Run
 }
 
-func (all *checkBatches) add(a Account, cfg Settings, q *Question) string {
+func (all *checkBatches) add(a Account, cfg Settings, q *Question, bundle *trialBundle) string {
 	k := checkKey{platform: a.Platform, model: cfg.Models[a.Platform], protocol: cfg.Protocols[a.Platform],
 		reasoning: cfg.Reasoning, timeout: cfg.Timeout, maxTokens: cfg.MaxTokens}
 	if k.protocol == "" {
 		k.protocol = "auto"
 	}
-	if q != nil {
-		k.prompt, k.format = q.Prompt, q.Format
+	if bundle != nil {
+		k.bundle, k.reference, k.swap = bundle.key, cfg.METReference, cfg.SwapLow
 		cfg.Fingerprint = nil
 	} else {
-		k.fingerprint = *cfg.Fingerprint
+		cfg.METReference, cfg.SwapLow = 0, ""
+		if q != nil {
+			k.prompt, k.format, k.benchmark, k.expected = q.Prompt, q.Format, q.Benchmark, q.Expected
+			cfg.Fingerprint = nil
+		} else {
+			k.fingerprint = *cfg.Fingerprint
+		}
 	}
 	b := all.byKey[k]
 	if b == nil {
 		cfg.Models = map[string]string{a.Platform: k.model}
 		cfg.Protocols = map[string]string{a.Platform: k.protocol}
 		b = &checkBatch{run: Run{ID: newID(), Settings: cfg, Scheduled: true}, seen: map[int64]bool{}}
-		if q != nil {
+		if bundle != nil {
+			b.run.Suite = Suite{Name: fmt.Sprintf("方法对照 · %d 题", len(bundle.questions)), Questions: cfg.trials(bundle.questions)}
+		} else if q != nil {
 			b.run.Suite = Suite{Name: q.Name, Questions: []Question{*q}}
 		}
 		all.byKey[k] = b
@@ -331,11 +353,14 @@ func (all *checkBatches) addMember(round int64, slot *checkSlot, a Account, now 
 	}
 	m.items = make([]checkItem, 0, len(slot.questions)+1)
 	if p.Settings.Fingerprint != nil {
-		m.items = append(m.items, checkItem{runID: all.add(a, p.Settings, nil)})
+		m.items = append(m.items, checkItem{runID: all.add(a, p.Settings, nil, nil)})
 	}
 	for i := range slot.questions {
 		q := &slot.questions[i]
-		m.items = append(m.items, checkItem{position: i + 1, runID: all.add(a, p.Settings, q), name: q.Name, format: q.Format})
+		m.items = append(m.items, checkItem{position: i + 1, runID: all.add(a, p.Settings, q, nil), name: q.Name, format: q.Format})
+	}
+	if len(slot.bundle.questions) > 0 {
+		m.items = append(m.items, checkItem{position: len(slot.questions) + 1, runID: all.add(a, p.Settings, nil, &slot.bundle), format: "bundle"})
 	}
 	return m
 }
@@ -347,6 +372,7 @@ type checkSlot struct {
 	name         string
 	accounts     []*Account
 	questions    []Question
+	bundle       trialBundle
 }
 
 func dueChecks(plans []Schedule, now time.Time, manualGroup int64) map[int64]*checkSlot {
@@ -405,4 +431,18 @@ func (s *Server) dispatchChecks(ctx context.Context, now time.Time, manualGroup 
 		s.engine.notify()
 	}
 	return queued, err
+}
+
+func (slot *checkSlot) referenceReady(now time.Time) bool {
+	cfg := slot.plan.Settings
+	if cfg.METReference == 0 {
+		return true
+	}
+	var active []Account
+	for _, a := range slot.accounts {
+		if skipAccount(*a, now) == "" && cfg.validateAccount(*a) == nil {
+			active = append(active, *a)
+		}
+	}
+	return cfg.validateReference(active) == nil
 }

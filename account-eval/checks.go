@@ -56,6 +56,8 @@ type questionResult struct {
 	Format     string `json:"format"`
 	Preview    int64  `json:"preview_id,omitempty"`
 	Characters int    `json:"characters,omitempty"`
+	Correct    *bool  `json:"correct,omitempty"`
+	Trial      string `json:"trial,omitempty"`
 	JSONValid  *bool  `json:"json_valid,omitempty"`
 }
 type checkResult struct {
@@ -147,7 +149,7 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
 	}
 	rows, err := s.db.QueryContext(ctx, `WITH plans AS MATERIALIZED (
         SELECT group_id,name,json_remove(data,'$.settings','$.question_ids') AS schedule,
-          EXISTS(SELECT 1 FROM json_each(p.data,'$.question_ids') q WHERE q.value NOT IN
+          EXISTS(SELECT 1 FROM json_each(p.data,'$.question_ids') q WHERE length(q.value)=32 AND q.value NOT IN
             (SELECT json_extract(j.value,'$.id') FROM suites s,json_each(s.data,'$.questions') j)) AS missing
         FROM schedules p WHERE ?1=0 OR p.group_id=?1)
         SELECT p.group_id,p.name,p.schedule,p.missing,
@@ -155,16 +157,20 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),`+reference+` AS previous_at,
         json_extract(x.data,'$.attempts'),CASE WHEN x.status='waiting_retry' THEN json_extract(x.data,'$.retry_at_ms') ELSE 0 END,
         COALESCE(x.status,''),COALESCE(x.mark,''),COALESCE(json_extract(x.data,'$.duration_ms'),0),
-        COALESCE(i.name,''),COALESCE(i.format,''),
+        CASE WHEN i.format='bundle' THEN json_extract(b.data,'$.suite.questions['||x.question||'].name') ELSE COALESCE(i.name,'') END,
+        CASE WHEN i.format='bundle' THEN json_extract(b.data,'$.suite.questions['||x.question||'].format') ELSE COALESCE(i.format,'') END,
+        json_extract(x.data,'$.correct'),
+        CASE WHEN i.format='bundle' THEN COALESCE(json_extract(b.data,'$.suite.questions['||x.question||'].trial'),'') ELSE '' END,
         CASE WHEN i.format='html' AND x.status='completed' AND length(json_extract(x.data,'$.html'))>0 THEN x.id ELSE 0 END,
-        CASE WHEN i.format IN ('text','json') THEN COALESCE(length(json_extract(x.data,'$.answer')),0) ELSE 0 END,
-        CASE WHEN i.format='json' AND x.status='completed' THEN COALESCE(json_valid(json_extract(x.data,'$.answer')),0) END,
+        CASE WHEN i.format IN ('text','json','bundle') THEN COALESCE(length(json_extract(x.data,'$.answer')),0) ELSE 0 END,
+        CASE WHEN (i.format='json' OR i.format='bundle' AND json_extract(b.data,'$.suite.questions['||x.question||'].format')='json') AND x.status='completed' THEN COALESCE(json_valid(json_extract(x.data,'$.answer')),0) END,
         CASE WHEN i.position=0 THEN COALESCE(NULLIF(json_extract(x.data,'$.model'),''),m.model) ELSE '' END,
         CASE WHEN i.position=0 THEN COALESCE(json_array_length(x.data,'$.fingerprint.samples'),0) ELSE 0 END,
         CASE WHEN i.position=0 THEN COALESCE(json_remove(json_extract(x.data,'$.fingerprint'),'$.samples'),'{}') END
         FROM plans p LEFT JOIN check_rounds c ON c.group_id=p.group_id AND `+filter+`
         `+members+`
         LEFT JOIN check_items i ON i.round_id=m.round_id AND i.account_id=m.account_id
+        LEFT JOIN runs b ON i.format='bundle' AND b.id=i.run_id
         LEFT JOIN results x ON x.account_id=i.account_id AND x.run_id=i.run_id
         ORDER BY p.group_id,c.at DESC,c.id DESC,m.account_id,previous_at,i.position,x.question`, args...)
 	if err != nil {
@@ -191,7 +197,7 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 		var member checkAccount
 		var result checkResult
 		if err := rows.Scan(&groupID, &name, &plan, &missing, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped, &previousAt, &attempts, &retryAt,
-			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Preview, &question.Characters, &question.JSONValid, &requested, &result.Samples, &fp); err != nil {
+			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Correct, &question.Trial, &question.Preview, &question.Characters, &question.JSONValid, &requested, &result.Samples, &fp); err != nil {
 			return nil, err
 		}
 		if g == nil || g.ID != groupID {

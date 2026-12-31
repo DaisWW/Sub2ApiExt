@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -71,7 +72,7 @@ func (s *Server) handler() http.Handler {
 			bad(w, 503, "无法读取主服务账户资料")
 			return
 		}
-		jsonReply(w, 200, map[string]any{"accounts": a, "groups": g})
+		jsonReply(w, 200, map[string]any{"accounts": a, "groups": g, "benchmarks": benchmarks})
 	})
 	api.HandleFunc("GET /api/suites", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.store.suites(r.Context())
@@ -82,6 +83,7 @@ func (s *Server) handler() http.Handler {
 		jsonReply(w, 200, v)
 	})
 	api.HandleFunc("POST /api/suites", s.saveSuite)
+	api.HandleFunc("POST /api/benchmark-preview", previewBenchmark)
 	api.HandleFunc("DELETE /api/suites/{id}", func(w http.ResponseWriter, r *http.Request) {
 		_, err := s.store.db.ExecContext(r.Context(), `DELETE FROM suites WHERE id=?`, r.PathValue("id"))
 		if err != nil {
@@ -91,7 +93,14 @@ func (s *Server) handler() http.Handler {
 		jsonReply(w, 200, map[string]bool{"ok": true})
 	})
 	api.HandleFunc("GET /api/runs", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.store.listRuns(r.Context(), r.URL.Query().Get("active") == "1")
+		active := r.URL.Query().Get("active") == "1"
+		var v any
+		var err error
+		if r.URL.Query().Get("summary") == "1" {
+			v, err = s.store.runSummaries(r.Context(), active)
+		} else {
+			v, err = s.store.listRuns(r.Context(), active)
+		}
 		if err != nil {
 			bad(w, 500, "无法读取任务")
 			return
@@ -230,10 +239,11 @@ func (s *Server) saveSuite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name       string   `json:"name"`
-		SuiteID    string   `json:"suite_id"`
-		AccountIDs []int64  `json:"account_ids"`
-		Settings   Settings `json:"settings"`
+		Name        string   `json:"name"`
+		SuiteID     string   `json:"suite_id"`
+		QuestionIDs []string `json:"question_ids,omitempty"`
+		AccountIDs  []int64  `json:"account_ids"`
+		Settings    Settings `json:"settings"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -244,12 +254,16 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	}
 	var suite Suite
 	var challenges [][]FingerprintChallenge
+	if req.SuiteID != "" && (len(req.QuestionIDs) > 0 || req.Settings.Fingerprint != nil) {
+		bad(w, 400, "整组测试不能同时指定选题或指纹，请改用题目编号")
+		return
+	}
+	if err := validateSelection(req.QuestionIDs); err != nil {
+		bad(w, 400, err.Error())
+		return
+	}
 	if f := req.Settings.Fingerprint; f != nil {
 		f.Recheck = false
-		if req.SuiteID != "" {
-			bad(w, 400, "指纹识别使用自动生成的挑战，请清除题组")
-			return
-		}
 		if err := f.validate(); err != nil {
 			bad(w, 400, err.Error())
 			return
@@ -260,7 +274,8 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 			bad(w, 500, "无法生成指纹挑战")
 			return
 		}
-	} else {
+	}
+	if req.SuiteID != "" {
 		suites, err := s.store.suites(r.Context())
 		if err != nil {
 			bad(w, 500, "无法读取题库")
@@ -272,10 +287,33 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		if suite.ID == "" {
-			bad(w, 400, "请先保存题组")
+	} else if len(req.QuestionIDs) > 0 {
+		var catalog questionCatalog
+		qs, err := catalog.resolve(r.Context(), s.store.db, req.QuestionIDs)
+		if errors.Is(err, errMissingQuestion) {
+			bad(w, 400, "选中题目已失效，请刷新后重选")
 			return
 		}
+		if err != nil {
+			bad(w, 500, "无法读取题库")
+			return
+		}
+		suite.Name = fmt.Sprintf("自选测评 · %d 题", len(qs))
+		if len(qs) == 1 && len(qs[0].Name) <= 180 {
+			suite.Name = qs[0].Name
+		}
+		if challenges != nil {
+			suite.Name = "指纹识别 + " + suite.Name
+		}
+		suite.Questions = append(suite.Questions, qs...)
+	}
+	if len(suite.Questions) == 0 {
+		bad(w, 400, "请选择至少一项测试")
+		return
+	}
+	if err := req.Settings.validateMethods(suite.Questions[len(challenges):]); err != nil {
+		bad(w, 400, err.Error())
+		return
 	}
 	all, _, err := s.source.catalog(r.Context())
 	if err != nil {
@@ -301,6 +339,11 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		bad(w, 400, err.Error())
 		return
 	}
+	if err := req.Settings.validateReference(accounts); err != nil {
+		bad(w, 400, err.Error())
+		return
+	}
+	suite.Questions = append(suite.Questions[:len(challenges)], req.Settings.trials(suite.Questions[len(challenges):])...)
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		name = suite.Name
@@ -320,7 +363,7 @@ func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
 		bad(w, 404, "任务不存在")
 		return
 	}
-	results, err := s.store.results(r.Context(), v.ID, false)
+	results, err := s.store.resultSummaries(r.Context(), v)
 	if err != nil {
 		bad(w, 500, "无法读取结果")
 		return
@@ -332,7 +375,11 @@ func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
 			v.Done++
 		}
 	}
-	jsonReply(w, 200, map[string]any{"run": v, "results": results})
+	reports := v.compare(results)
+	for i := range results {
+		results[i].Answer = ""
+	}
+	jsonReply(w, 200, map[string]any{"run": v, "results": results, "comparisons": reports})
 }
 
 func (s *Server) deleteRuns(w http.ResponseWriter, r *http.Request) {
@@ -398,7 +445,7 @@ func (s *Server) retryRun(w http.ResponseWriter, r *http.Request) {
 	ids := map[int64]bool{}
 	for _, c := range results {
 		cell := Result{AccountID: c.AccountID, Question: c.Question}
-		if old.Settings.Fingerprint != nil {
+		if old.isFingerprint(c.Question) {
 			if c.Question < 0 || c.Question >= len(old.Challenges) || len(old.Challenges[c.Question]) != old.Settings.Fingerprint.Count {
 				bad(w, 409, "原批次缺少完整挑战，请新建测评")
 				return

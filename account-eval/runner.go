@@ -198,8 +198,11 @@ func (e *Engine) workBatch(ctx context.Context, id string) error {
 	byAccount := map[int64][]Result{}
 	var detector *lmfpd.Detector
 	var prepareErr error
-	if r.Settings.Fingerprint != nil {
-		detector, prepareErr = e.fingerprints.prepare(ctx)
+	for _, cell := range cells {
+		if r.isFingerprint(cell.Question) {
+			detector, prepareErr = e.fingerprints.prepare(ctx)
+			break
+		}
 	}
 	for _, c := range cells {
 		byAccount[c.AccountID] = append(byAccount[c.AccountID], c)
@@ -259,17 +262,29 @@ func (e *Engine) workBatch(ctx context.Context, id string) error {
 					}
 					worker.retry = len(cell.Attempts)
 					var out Result
+					if cell.Question < 0 || cell.Question >= len(r.Suite.Questions) {
+						failed(fmt.Errorf("测评题目索引无效: %d", cell.Question))
+						return
+					}
+					q := r.Suite.Questions[cell.Question]
 					switch {
+					case !r.isFingerprint(cell.Question):
+						cfg := r.Settings
+						cfg.Fingerprint = nil
+						if q.Trial == "low" {
+							cfg.Reasoning = cfg.SwapLow
+						}
+						out = worker.ask(workerCtx, cell.AccountID, cfg, q)
+					case cell.Question >= len(r.Challenges) || len(r.Challenges[cell.Question]) != r.Settings.Fingerprint.Count:
+						out = Result{Status: "failed", FailureStage: "指纹识别", Error: "原批次缺少完整挑战"}
 					case prepareErr != nil:
 						out = Result{Status: "failed", FailureStage: "准备参考库", Error: prepareErr.Error(), Fingerprint: cell.Fingerprint}
-					case detector != nil:
+					default:
 						out, err = worker.fingerprintRound(workerCtx, detector, cell, r.Settings, r.Challenges[cell.Question])
 						if err != nil {
 							failed(err)
 							return
 						}
-					default:
-						out = worker.ask(workerCtx, cell.AccountID, r.Settings, r.Suite.Questions[cell.Question])
 					}
 					out.ID = cell.ID
 					out.RunID = id
@@ -279,8 +294,11 @@ func (e *Engine) workBatch(ctx context.Context, id string) error {
 						out.Status = "interrupted"
 						out.Error = "服务停止或任务被取消"
 					}
+					if out.Status == "completed" {
+						out.Correct = q.grade(out.Answer)
+					}
 					if r.Scheduled {
-						out.recordAttempt(cell, r.Suite.Questions[cell.Question].Format, time.Now())
+						out.recordAttempt(cell, q.Format, time.Now())
 					}
 					persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 					err = e.store.finish(persistCtx, out)

@@ -179,12 +179,54 @@ func (s *Store) runs(ctx context.Context) ([]Run, error) {
 	return s.listRuns(ctx, false)
 }
 
-func (s *Store) listRuns(ctx context.Context, activeOnly bool) ([]Run, error) {
+func (s *Store) queryRuns(ctx context.Context, activeOnly bool, fields string) (*sql.Rows, error) {
 	filter := ""
 	if activeOnly {
 		filter = " WHERE r.status IN ('queued','running','cancelling')"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running','waiting_retry')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id`+filter+` GROUP BY r.id ORDER BY r.seq DESC`)
+	return s.db.QueryContext(ctx, `SELECT `+fields+`,r.status,COUNT(x.id),
+		COALESCE(SUM(x.status NOT IN ('queued','running','waiting_retry')),0)
+		FROM runs r LEFT JOIN results x ON x.run_id=r.id`+filter+` GROUP BY r.id ORDER BY r.seq DESC`)
+}
+
+type runSummary struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	CreatedAt string          `json:"created_at"`
+	ParentID  string          `json:"parent_id,omitempty"`
+	Settings  json.RawMessage `json:"settings"`
+	Accounts  int             `json:"account_count"`
+	Questions int             `json:"question_count"`
+	Status    string          `json:"status"`
+	Total     int             `json:"total"`
+	Done      int             `json:"done"`
+}
+
+// Keep repeated prompts, answer keys and account snapshots out of list polling.
+func (s *Store) runSummaries(ctx context.Context, activeOnly bool) ([]runSummary, error) {
+	rows, err := s.queryRuns(ctx, activeOnly, `r.id,json_extract(r.data,'$.name'),json_extract(r.data,'$.created_at'),
+		COALESCE(json_extract(r.data,'$.parent_id'),''),json_extract(r.data,'$.settings'),json_array_length(r.data,'$.accounts'),
+		(SELECT COUNT(*) FROM json_each(r.data,'$.suite.questions') q WHERE json_extract(q.value,'$.trial') IS NULL)
+		- COALESCE(json_extract(r.data,'$.settings.fingerprint.rounds'),0)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []runSummary{}
+	for rows.Next() {
+		var r runSummary
+		var settings []byte
+		if err := rows.Scan(&r.ID, &r.Name, &r.CreatedAt, &r.ParentID, &settings, &r.Accounts, &r.Questions, &r.Status, &r.Total, &r.Done); err != nil {
+			return nil, err
+		}
+		r.Settings = settings
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listRuns(ctx context.Context, activeOnly bool) ([]Run, error) {
+	rows, err := s.queryRuns(ctx, activeOnly, `json_remove(r.data,'$.fingerprint_challenges')`)
 	if err != nil {
 		return nil, err
 	}
@@ -256,12 +298,22 @@ func (s *Store) deleteRuns(ctx context.Context, ids []string) error {
 	return tx.Commit()
 }
 
+const summaryFields = "json_remove(data,'$.answer','$.html','$.fingerprint.samples','$.fingerprint.analysis','$.fingerprint.tokenizer.counts')"
+
 func (s *Store) results(ctx context.Context, id string, full bool) ([]Result, error) {
-	projection := "json_remove(data,'$.answer','$.html','$.fingerprint.samples','$.fingerprint.analysis','$.fingerprint.tokenizer.counts')"
+	projection := summaryFields
 	if full {
 		projection = "data"
 	}
 	return s.readResults(ctx, id, projection, "")
+}
+
+func (s *Store) resultSummaries(ctx context.Context, r Run) ([]Result, error) {
+	if !r.reportReady() || r.Settings.METReference == 0 {
+		return s.results(ctx, r.ID, false)
+	}
+	// MET needs only a prefix per response. It is removed before sending summaries.
+	return s.readResults(ctx, r.ID, `json_set(`+summaryFields+`,'$.answer',substr(json_extract(data,'$.answer'),1,200))`, "")
 }
 
 func (s *Store) retryResults(ctx context.Context, id string, reuseSamples bool) ([]Result, error) {

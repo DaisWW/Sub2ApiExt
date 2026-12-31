@@ -76,37 +76,6 @@ func (s *Store) purgeCheckRound(ctx context.Context, cutoff int64) error {
 	return tx.Commit()
 }
 
-// Resolve all due plans against the same library snapshot, inside the write
-// transaction. Fingerprint-only plans need no library read.
-type questionCatalog map[string]Question
-
-func (catalog *questionCatalog) resolve(ctx context.Context, tx *sql.Tx, ids []string) ([]Question, error) {
-	if len(ids) == 0 {
-		return nil, nil
-	}
-	if *catalog == nil {
-		suites, err := readSuites(tx.QueryContext(ctx, "SELECT data FROM suites"))
-		if err != nil {
-			return nil, err
-		}
-		*catalog = make(questionCatalog)
-		for _, suite := range suites {
-			for _, q := range suite.Questions {
-				(*catalog)[q.ID] = q
-			}
-		}
-	}
-	out := make([]Question, 0, len(ids))
-	for _, id := range ids {
-		q, ok := (*catalog)[id]
-		if !ok {
-			return nil, errMissingQuestion
-		}
-		out = append(out, q)
-	}
-	return out, nil
-}
-
 func (s *Store) schedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT data FROM schedules ORDER BY group_id")
 	if err != nil {
@@ -136,8 +105,12 @@ func (s *Store) saveSchedules(ctx context.Context, p Schedule, targets map[int64
 	defer tx.Rollback()
 	if p.Enabled {
 		var catalog questionCatalog
-		if _, err := catalog.resolve(ctx, tx, p.QuestionIDs); err != nil {
+		qs, err := catalog.resolve(ctx, tx, p.QuestionIDs)
+		if err != nil {
 			return err
+		}
+		if p.Settings.validateMethods(qs) != nil {
+			return errMethods
 		}
 	}
 	for id, name := range targets {
@@ -242,6 +215,16 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 		if err != nil {
 			return false, err
 		}
+		cfg := slot.plan.Settings
+		reason := ""
+		if err := cfg.validateMethods(slot.questions); err != nil {
+			reason = err.Error()
+		} else if !slot.referenceReady(now) {
+			reason = "MET 缺少可用的同平台对照账户或待测账户"
+		}
+		if reason != "" && slot.deadline.IsZero() {
+			return false, errMethods
+		}
 		round, err := slot.claim(ctx, tx)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -249,6 +232,14 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 		if err != nil {
 			return false, err
 		}
+		// Show a skipped round instead of leaving stale measurements on the monitor.
+		if reason != "" {
+			for _, a := range slot.accounts {
+				members = append(members, checkMember{round: round, account: a.ID, name: a.Name, model: cfg.Models[a.Platform], skipped: reason})
+			}
+			continue
+		}
+		slot.prepareTrials()
 		for _, a := range slot.accounts {
 			members = append(members, batches.addMember(round, slot, *a, now))
 		}
