@@ -114,3 +114,52 @@ test('background refresh avoids rebuilding an unchanged list and does not poll h
   await panel.load({silent: true});
   assert.equal(count, 2);
 });
+
+test('mixed states keep per-check colors and totals independent of filters and manual review', async () => {
+  const skipped = { status: 'skipped' };
+  const mixed = [
+    { account_id: 1, fingerprints: [{ ...fp, mark: 'fail' }], pelican: { status: 'completed', preview_id: 61 } },
+    { account_id: 2, fingerprints: [skipped], pelican: { status: 'running' } },
+    { account_id: 3, fingerprints: [fp, skipped] },
+    { account_id: 4, fingerprints: [skipped], pelican: skipped },
+    { account_id: 5, fingerprints: [{ status: 'failed' }], pelican: { status: 'queued' } }
+  ];
+  const { panel, element, list } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: mixed }] }] }));
+  await panel.load();
+  for (const [status, ids] of [['review', [1]], ['active', [2, 5]], ['failed', [3]], ['skipped', [4]]]) {
+    element('#checkStatus').value = status;
+    element('#checkStatus').trigger('change');
+    assert.deepEqual([...list.innerHTML.matchAll(/data-account="(\d+)"/g)].map((m) => Number(m[1])), ids);
+    assert.match(list.innerHTML, /已结束 3\/5/);
+    assert.match(list.innerHTML, /指纹匹配 1\/5/);
+    assert.match(list.innerHTML, /鹈鹕完成 1\/4/);
+    if (status === 'review') {
+      assert.match(list.innerHTML, /class="check-review">匹配/);
+      assert.match(list.innerHTML, /class="check-complete"><button/);
+    }
+  }
+});
+
+test('history uses the selected group and account and opens only the chosen round preview', async () => {
+  const earlier = { ...accounts[0], model: '<old>', pelican: { status: 'completed', preview_id: 55 } };
+  const requests = [];
+  const { panel, element, list } = setup((path) => {
+    requests.push(path);
+    return { groups: [requests.length === 1 ? group : { ...group, rounds: [{ at, accounts: [earlier] }] }] };
+  });
+  await panel.load();
+  list.trigger('click', selectRow('detail'));
+  const content = element('#checkContent');
+  let history;
+  await content.onclick({ target: { dataset: { action: 'history' }, isConnected: true, replaceWith(node) { history = node; } } });
+  assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
+  assert.match(history.innerHTML, /&lt;old&gt;/);
+  history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
+  assert.match(element('#checkTime').textContent, /<old>/);
+  content.onclick({ target: selectRow('preview') });
+  assert.equal(content.children[0].src, '/api/v1/monitor/checks/preview/55');
+  assert.equal(content.children[0].referrerPolicy, 'no-referrer');
+  assert.equal(content.onclick, null);
+  await panel.load({ silent: true });
+  assert.equal(requests.length, 2);
+});
