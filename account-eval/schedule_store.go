@@ -17,11 +17,46 @@ CREATE TABLE IF NOT EXISTS check_rounds(
   manual INTEGER NOT NULL,deadline INTEGER NOT NULL, UNIQUE(group_id,at,manual));
 CREATE TABLE IF NOT EXISTS check_members(
   round_id INTEGER NOT NULL REFERENCES check_rounds(id),account_id INTEGER NOT NULL,name TEXT NOT NULL,
-  model TEXT NOT NULL,skipped TEXT NOT NULL,fp TEXT REFERENCES runs(id) ON DELETE SET NULL,
-  pelican TEXT REFERENCES runs(id) ON DELETE SET NULL,PRIMARY KEY(round_id,account_id));
+  model TEXT NOT NULL,skipped TEXT NOT NULL,PRIMARY KEY(round_id,account_id));
+CREATE TABLE IF NOT EXISTS check_items(
+  round_id INTEGER NOT NULL,account_id INTEGER NOT NULL,position INTEGER NOT NULL,
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  name TEXT NOT NULL DEFAULT '',format TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY(round_id,account_id) REFERENCES check_members(round_id,account_id) ON DELETE CASCADE,
+  PRIMARY KEY(round_id,account_id,position));
 CREATE INDEX IF NOT EXISTS check_group_round ON check_rounds(group_id,id);
-CREATE INDEX IF NOT EXISTS check_fp ON check_members(fp,account_id);
-CREATE INDEX IF NOT EXISTS check_pelican ON check_members(pelican,account_id);`
+CREATE INDEX IF NOT EXISTS check_item_run ON check_items(run_id,account_id);`
+
+// Resolve all due plans against the same library snapshot, inside the write
+// transaction. Fingerprint-only plans need no library read.
+type questionCatalog map[string]Question
+
+func (catalog *questionCatalog) resolve(ctx context.Context, tx *sql.Tx, ids []string) ([]Question, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if *catalog == nil {
+		suites, err := readSuites(tx.QueryContext(ctx, "SELECT data FROM suites"))
+		if err != nil {
+			return nil, err
+		}
+		*catalog = make(questionCatalog)
+		for _, suite := range suites {
+			for _, q := range suite.Questions {
+				(*catalog)[q.ID] = q
+			}
+		}
+	}
+	out := make([]Question, 0, len(ids))
+	for _, id := range ids {
+		q, ok := (*catalog)[id]
+		if !ok {
+			return nil, errMissingQuestion
+		}
+		out = append(out, q)
+	}
+	return out, nil
+}
 
 func (s *Store) schedules(ctx context.Context) ([]Schedule, error) {
 	rows, err := s.db.QueryContext(ctx, "SELECT data FROM schedules ORDER BY group_id")
@@ -50,6 +85,12 @@ func (s *Store) saveSchedules(ctx context.Context, p Schedule, targets map[int64
 		return err
 	}
 	defer tx.Rollback()
+	if p.Enabled {
+		var catalog questionCatalog
+		if _, err := catalog.resolve(ctx, tx, p.QuestionIDs); err != nil {
+			return err
+		}
+	}
 	for id, name := range targets {
 		// A deleted group can only have its existing schedule disabled.
 		if name == nil {
@@ -93,7 +134,7 @@ func (slot *checkSlot) claim(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var id int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO check_rounds(group_id,at,manual,deadline)
         SELECT group_id,?1,?2,?3 FROM schedules WHERE group_id=?4 AND data=?5
-        AND NOT EXISTS (SELECT 1 FROM check_members m JOIN runs r ON r.id IN (m.fp,m.pelican)
+        AND NOT EXISTS (SELECT 1 FROM check_items m JOIN runs r ON r.id=m.run_id
             WHERE m.round_id=(SELECT MAX(id) FROM check_rounds WHERE group_id=?4)
             AND r.status IN ('queued','running','cancelling'))
         ON CONFLICT DO NOTHING RETURNING id`, slot.at.Unix(), slot.deadline.IsZero(), slot.deadline.Unix(), slot.plan.GroupID, string(raw)).Scan(&id)
@@ -112,7 +153,15 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 	defer tx.Rollback()
 	batches := checkBatches{byKey: make(map[checkKey]*checkBatch)}
 	var members []checkMember
+	var catalog questionCatalog
 	for _, slot := range slots {
+		slot.questions, err = catalog.resolve(ctx, tx, slot.plan.QuestionIDs)
+		if errors.Is(err, errMissingQuestion) && !slot.deadline.IsZero() {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
 		round, err := slot.claim(ctx, tx)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -121,7 +170,7 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 			return false, err
 		}
 		for _, a := range slot.accounts {
-			members = append(members, batches.addMember(round, slot.plan, *a, now))
+			members = append(members, batches.addMember(round, slot, *a, now))
 		}
 		// A manual request targets exactly one group and must queue real work.
 		if slot.deadline.IsZero() && len(batches.order) == 0 {
@@ -144,9 +193,15 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 		op = runOperation{}
 	}
 	for _, m := range members {
-		if _, err = tx.ExecContext(ctx, `INSERT INTO check_members(round_id,account_id,name,model,skipped,fp,pelican)
-            VALUES(?,?,?,?,?,?,?)`, m.round, m.account, m.name, m.model, m.skipped, m.fp, m.pelican); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO check_members(round_id,account_id,name,model,skipped)
+            VALUES(?,?,?,?,?)`, m.round, m.account, m.name, m.model, m.skipped); err != nil {
 			return false, err
+		}
+		for _, item := range m.items {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO check_items(round_id,account_id,position,run_id,name,format)
+                VALUES(?,?,?,?,?,?)`, m.round, m.account, item.position, item.runID, item.name, item.format); err != nil {
+				return false, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -159,8 +214,8 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 // in flight keep their original timeout. Explicit admin runs ignore the window.
 func (s *Store) permitCheck(ctx context.Context, run string, a Account, now func() time.Time) bool {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.group_id,c.manual,c.at,c.deadline
-        FROM check_members m JOIN check_rounds c ON c.id=m.round_id
-        WHERE (m.fp=?1 OR m.pelican=?1) AND m.account_id=?2`, run, a.ID)
+        FROM check_items m JOIN check_rounds c ON c.id=m.round_id
+        WHERE m.run_id=? AND m.account_id=?`, run, a.ID)
 	if err != nil {
 		return false
 	}

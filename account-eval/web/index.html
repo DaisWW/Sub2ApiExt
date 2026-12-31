@@ -29,7 +29,7 @@
 <section id="library" class="tab"><div class="workspace-intro"><div><h2>题库</h2><p>保存常用问题，下一次测试直接选择。修改题库会保留历史批次的原题。</p></div><button id="back-to-test">返回测试</button></div><div class="panel library-panel"><div class="heading"><h2>编辑题组</h2><button id="new-suite">新建题组</button></div><div class="row"><label class="grow">已保存的题组<select id="suite-select"></select></label><button id="copy-suite">复制</button><button id="delete-suite" class="danger subtle">删除</button></div><label>题组名称<input id="suite-name" maxlength="80" placeholder="例如：逻辑与 SVG 动画"></label><div id="questions"></div><div class="row"><button id="add-question">＋ 添加一道题</button><span id="suite-state" class="muted"></span></div><div class="launch"><button id="save-suite">保存题组</button><button id="use-suite" class="primary">保存并用于测试</button></div></div></section>
 <section id="history" class="tab"><div class="workspace-intro"><div><h2>历史记录</h2><p>查看做题和指纹批次的参数、原始回答及结果。</p></div><button id="refresh-runs">刷新记录</button></div><div class="history-columns"><aside class="panel history-list"><h2>测试批次</h2><div class="history-tools"><label><input id="select-all-runs" type="checkbox">全选已结束批次</label><div class="row"><span id="run-selection-count" class="muted">已选 0 个批次</span><button id="delete-selected-runs" class="danger" disabled>删除所选</button></div><p class="hint">仅支持删除已结束的批次，删除前需确认。</p></div><div id="runs"></div></aside><div id="history-detail"><div id="history-empty" class="panel empty">选择一个历史批次查看结果。</div></div></div></section>
 <section id="schedules" class="tab">
-<div class="workspace-intro"><div><h2>定时检测</h2><p>每个分组独立设置，按北京时间执行。所有能访问内网渠道监控的人员都可查看定时结果和鹈鹕动画。</p></div><button id="schedule-refresh">刷新计划</button></div>
+<div class="workspace-intro"><div><h2>定时检测</h2><p>北京时间执行。内网可查看题名、检测摘要和 HTML 预览。</p></div><button id="schedule-refresh">刷新计划与题库</button></div>
 <div id="schedule-status" class="panel empty" role="status">正在读取检测计划…</div>
 <form id="schedule-form" class="test-columns" hidden>
 <div class="panel">
@@ -44,12 +44,14 @@
 </div>
 <div class="panel">
 <div class="heading"><h2><span class="step">2</span>检测项目与模型</h2></div>
-<fieldset class="eval-mode"><legend>可多选</legend><label><input id="schedule-fp" type="checkbox">指纹识别</label><label><input id="schedule-pelican" type="checkbox">鹈鹕检测</label></fieldset>
+<label class="fp-check"><input id="schedule-fp" type="checkbox">指纹识别</label>
 <fieldset id="schedule-fp-options">
 <div class="row"><label>每轮样本<select id="schedule-count"><option>1</option><option>2</option><option>3</option></select></label><label>检测轮数<input id="schedule-rounds" type="number" min="1" max="20" required></label><label>轮内并发<select id="schedule-parallel"><option>1</option><option>2</option><option>3</option></select></label></div>
 <label class="fp-check"><input id="schedule-strict" type="checkbox">严格模式（3 个有效样本才能计算置信度）</label>
 </fieldset>
-<div id="schedule-pelican-options"><label>鹈鹕题目<select id="schedule-question"></select></label><details class="question-preview"><summary>查看原题 · 保存后不随题库修改</summary><pre id="schedule-prompt"></pre></details></div>
+<div class="row"><strong id="schedule-question-count" class="grow" aria-live="polite"></strong><button id="schedule-library" type="button">前往题库</button></div>
+<p class="hint" id="schedule-question-hint"></p>
+<div id="schedule-questions" role="group" aria-labelledby="schedule-question-count" aria-describedby="schedule-question-hint"></div>
 <div id="schedule-model-settings"></div>
 <div class="row"><label id="schedule-reasoning-label">OpenAI 推理强度<select id="schedule-reasoning"></select></label><label>单批账户并发<input id="schedule-concurrency" type="number" min="1" max="32" required></label></div>
 <details class="advanced-settings"><summary>高级参数</summary><div id="schedule-protocol-settings"></div><div class="row"><label>单题超时（秒）<input id="schedule-timeout" type="number" min="5" max="3600" required></label><label>输出 Token 上限<input id="schedule-max-tokens" type="number" min="0" required></label></div><p class="hint">Token 上限 0 使用默认值，Codex OAuth 需设为 0。</p></details>

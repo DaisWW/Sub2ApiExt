@@ -13,19 +13,17 @@ import (
 var beijing = time.FixedZone("Asia/Shanghai", 8*3600)
 
 type Schedule struct {
-	GroupID  int64     `json:"group_id"`
-	Enabled  bool      `json:"enabled"`
-	Weekdays []int     `json:"weekdays"`
-	Start    string    `json:"start"`
-	End      string    `json:"end"`
-	Interval int       `json:"interval_minutes"`
-	Settings Settings  `json:"settings"`
-	Pelican  *Question `json:"pelican,omitempty"`
+	GroupID     int64    `json:"group_id"`
+	Enabled     bool     `json:"enabled"`
+	Weekdays    []int    `json:"weekdays"`
+	Start       string   `json:"start"`
+	End         string   `json:"end"`
+	Interval    int      `json:"interval_minutes"`
+	Settings    Settings `json:"settings"`
+	QuestionIDs []string `json:"question_ids,omitempty"`
 }
 
-func pelicanSuite(q Question) Suite {
-	return Suite{Name: "鹈鹕", Questions: []Question{q}}
-}
+var errMissingQuestion = errors.New("计划中的题目已删除，请重新选择后保存")
 
 func (p Schedule) validate() error {
 	for _, value := range []string{p.Start, p.End} {
@@ -50,14 +48,18 @@ func (p Schedule) validate() error {
 		if f.Tokenizer || f.Recheck {
 			return errors.New("定时检测不支持额外探测")
 		}
-	} else if p.Pelican == nil {
+	} else if len(p.QuestionIDs) == 0 {
 		return errors.New("请至少选择一项检测")
 	}
-	if p.Pelican != nil {
-		suite := pelicanSuite(*p.Pelican)
-		if p.Pelican.Format != "html" || suite.validate() != nil {
-			return errors.New("请选择有效的 HTML 鹈鹕题目")
+	if len(p.QuestionIDs) > 100 {
+		return errors.New("每个计划最多选择 100 道题")
+	}
+	seen := make(map[string]bool, len(p.QuestionIDs))
+	for _, id := range p.QuestionIDs {
+		if !validID.MatchString(id) || seen[id] {
+			return errQuestionID
 		}
+		seen[id] = true
 	}
 	return p.Settings.validate(nil)
 }
@@ -126,7 +128,7 @@ func (s *Server) saveSchedules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.saveSchedules(ctx, p, targets); err != nil {
-		if errors.Is(err, errScheduleGroup) {
+		if errors.Is(err, errScheduleGroup) || errors.Is(err, errMissingQuestion) {
 			bad(w, 400, err.Error())
 		} else {
 			bad(w, 500, "无法保存检测设置")
@@ -190,6 +192,10 @@ func (s *Server) runSchedule(w http.ResponseWriter, r *http.Request) {
 	if op.Key != "" && (err == nil || errors.Is(err, errOperationExists)) && s.replayRun(w, r, op) {
 		return
 	}
+	if errors.Is(err, errMissingQuestion) {
+		bad(w, 409, err.Error())
+		return
+	}
 	if err != nil {
 		bad(w, 503, "定时检测创建失败")
 		return
@@ -237,7 +243,12 @@ func skipAccount(a Account, now time.Time) string {
 type checkMember struct {
 	round, account       int64
 	name, model, skipped string
-	fp, pelican          *string
+	items                []checkItem
+}
+
+type checkItem struct {
+	runID, name, format string
+	position            int // zero is the independent fingerprint run
 }
 
 type checkBatch struct {
@@ -248,9 +259,9 @@ type checkBatch struct {
 // Group, display label and account concurrency do not affect the request.
 // Use comparable values so matching a member never serializes the entire prompt.
 type checkKey struct {
-	platform, model, protocol, reasoning, prompt string
-	timeout, maxTokens                           int
-	fingerprint                                  FingerprintOptions
+	platform, model, protocol, reasoning, prompt, format string
+	timeout, maxTokens                                   int
+	fingerprint                                          FingerprintOptions
 }
 
 type checkBatches struct {
@@ -258,14 +269,14 @@ type checkBatches struct {
 	order []*Run
 }
 
-func (all *checkBatches) add(a Account, cfg Settings, q *Question) *string {
+func (all *checkBatches) add(a Account, cfg Settings, q *Question) string {
 	k := checkKey{platform: a.Platform, model: cfg.Models[a.Platform], protocol: cfg.Protocols[a.Platform],
 		reasoning: cfg.Reasoning, timeout: cfg.Timeout, maxTokens: cfg.MaxTokens}
 	if k.protocol == "" {
 		k.protocol = "auto"
 	}
 	if q != nil {
-		k.prompt = q.Prompt
+		k.prompt, k.format = q.Prompt, q.Format
 		cfg.Fingerprint = nil
 	} else {
 		k.fingerprint = *cfg.Fingerprint
@@ -276,7 +287,7 @@ func (all *checkBatches) add(a Account, cfg Settings, q *Question) *string {
 		cfg.Protocols = map[string]string{a.Platform: k.protocol}
 		b = &checkBatch{run: Run{ID: newID(), Settings: cfg, Scheduled: true}, seen: map[int64]bool{}}
 		if q != nil {
-			b.run.Suite = pelicanSuite(*q)
+			b.run.Suite = Suite{Name: q.Name, Questions: []Question{*q}}
 		}
 		all.byKey[k] = b
 		all.order = append(all.order, &b.run)
@@ -286,10 +297,11 @@ func (all *checkBatches) add(a Account, cfg Settings, q *Question) *string {
 		b.run.Accounts = append(b.run.Accounts, a)
 		b.seen[a.ID] = true
 	}
-	return &b.run.ID
+	return b.run.ID
 }
 
-func (all *checkBatches) addMember(round int64, p Schedule, a Account, now time.Time) checkMember {
+func (all *checkBatches) addMember(round int64, slot *checkSlot, a Account, now time.Time) checkMember {
+	p := slot.plan
 	m := checkMember{round: round, account: a.ID, name: a.Name, model: p.Settings.Models[a.Platform], skipped: skipAccount(a, now)}
 	if m.skipped != "" {
 		return m
@@ -298,11 +310,13 @@ func (all *checkBatches) addMember(round int64, p Schedule, a Account, now time.
 		m.skipped = "检测参数不兼容"
 		return m
 	}
+	m.items = make([]checkItem, 0, len(slot.questions)+1)
 	if p.Settings.Fingerprint != nil {
-		m.fp = all.add(a, p.Settings, nil)
+		m.items = append(m.items, checkItem{runID: all.add(a, p.Settings, nil)})
 	}
-	if p.Pelican != nil {
-		m.pelican = all.add(a, p.Settings, p.Pelican)
+	for i := range slot.questions {
+		q := &slot.questions[i]
+		m.items = append(m.items, checkItem{position: i + 1, runID: all.add(a, p.Settings, q), name: q.Name, format: q.Format})
 	}
 	return m
 }
@@ -313,6 +327,7 @@ type checkSlot struct {
 	at, deadline time.Time
 	name         string
 	accounts     []*Account
+	questions    []Question
 }
 
 func dueChecks(plans []Schedule, now time.Time, manualGroup int64) map[int64]*checkSlot {

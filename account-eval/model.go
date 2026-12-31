@@ -11,6 +11,7 @@ import (
 )
 
 type Question struct {
+	ID          string `json:"id,omitempty"`
 	numberLimit int
 	tokenizer   bool
 	Name        string `json:"name"`

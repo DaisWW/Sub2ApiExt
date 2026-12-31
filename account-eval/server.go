@@ -217,7 +217,11 @@ func (s *Server) saveSuite(w http.ResponseWriter, r *http.Request) {
 		bad(w, 400, "题组 ID 无效")
 		return
 	}
-	if err := s.store.saveSuite(r.Context(), v); err != nil {
+	if err := s.store.saveSuite(r.Context(), &v); err != nil {
+		if errors.Is(err, errQuestionID) {
+			bad(w, 400, err.Error())
+			return
+		}
 		bad(w, 500, "保存题组失败")
 		return
 	}

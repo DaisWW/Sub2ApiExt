@@ -342,11 +342,11 @@ func TestSnapshotRecoveryKeepsCompletedAndQueuedBatches(t *testing.T) {
 	addRun(t, s, r)
 	queued := testRun(newID())
 	addRun(t, s, queued)
-	if err = s.saveSuite(ctx, r.Suite); err != nil {
+	if err = s.saveSuite(ctx, &r.Suite); err != nil {
 		t.Fatal(err)
 	}
 	r.Suite.Questions[0].Prompt = "edited later"
-	s.saveSuite(ctx, r.Suite)
+	s.saveSuite(ctx, &r.Suite)
 	s.db.ExecContext(ctx, `UPDATE runs SET status='running' WHERE id=?`, r.ID)
 	cells, _ := s.results(ctx, r.ID, false)
 	s.db.ExecContext(ctx, `UPDATE results SET status='running' WHERE id=?`, cells[0].ID)

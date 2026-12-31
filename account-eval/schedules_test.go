@@ -11,9 +11,11 @@ import (
 	"time"
 )
 
+const sampleQuestionID = "0123456789abcdef0123456789abcdef"
+
 func samplePlan() Schedule {
 	p := Schedule{Enabled: true, Start: "08:00", End: "22:00", Interval: 120, Weekdays: []int{1, 2, 3, 4, 5}, Settings: testRun("test").Settings,
-		Pelican: &Question{Name: "鹈鹕", Format: "html", Prompt: "private-prompt"}}
+		QuestionIDs: []string{sampleQuestionID}}
 	p.Settings.Fingerprint = &FingerprintOptions{Count: 3, Rounds: 1, Parallel: 3}
 	return p
 }
@@ -37,7 +39,7 @@ func TestScheduleTimeWindow(t *testing.T) {
 	}
 	for _, change := range []func(*Schedule){
 		func(p *Schedule) { p.End = p.Start }, func(p *Schedule) { p.Interval = 0 }, func(p *Schedule) { p.Weekdays = []int{0} },
-		func(p *Schedule) { p.Weekdays = nil }, func(p *Schedule) { p.Pelican.Format = "text" }, func(p *Schedule) { p.Settings.Fingerprint = nil; p.Pelican = nil },
+		func(p *Schedule) { p.Weekdays = nil }, func(p *Schedule) { p.QuestionIDs = []string{"bad"} }, func(p *Schedule) { p.Settings.Fingerprint = nil; p.QuestionIDs = nil },
 	} {
 		p := samplePlan()
 		change(&p)
@@ -58,6 +60,14 @@ func scheduleFixture(t *testing.T) (*Server, func(string, string, string, any) *
 	}))
 	t.Cleanup(auth.Close)
 	store := testStore(t)
+	suite := Suite{ID: newID(), Name: "示例题组", Questions: []Question{{ID: sampleQuestionID, Name: "动画", Format: "html", Prompt: "private-prompt"}}}
+	data, err := json.Marshal(suite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(context.Background(), "INSERT INTO suites(id,data) VALUES(?,?)", suite.ID, string(data)); err != nil {
+		t.Fatal(err)
+	}
 	e := &Engine{store: store, wake: make(chan struct{}, 1)}
 	s := &Server{store: store, engine: e, source: browserSource{}, gateway: &Gateway{base: auth.URL, client: auth.Client()}}
 	h := s.handler()
@@ -160,7 +170,6 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 	}
 	plan.End = "09:00"
 	plan.Settings.Concurrency = 1
-	plan.Pelican.Name = "同题另一名称"
 	if w := save(1); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -247,8 +256,8 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	addRun(t, s.store, manual)
 	db := s.store.db
 	if _, err := db.ExecContext(ctx, `UPDATE results SET status='completed',data='{"html":"<svg>private-manual</svg>","answer":"private-answer"}';
-        UPDATE results SET data='{"html":"<svg>public-pelican</svg>","answer":"private-answer","error":"private-error"}' WHERE run_id IN (SELECT pelican FROM check_members);
-        UPDATE results SET data='{"fingerprint":{"leader":"candidate","verdict":"match","samples":[{"text":"private-sample"}],"analysis":{"probability":0.92,"used_outputs":1,"results":[{"model":"candidate","score":1}]}}}' WHERE run_id IN (SELECT fp FROM check_members);
+        UPDATE results SET data='{"html":"<svg>public-pelican</svg>","answer":"private-answer","error":"private-error"}' WHERE run_id IN (SELECT run_id FROM check_items WHERE position>0);
+        UPDATE results SET data='{"fingerprint":{"leader":"candidate","verdict":"match","samples":[{"text":"private-sample"}],"analysis":{"probability":0.92,"used_outputs":1,"results":[{"model":"candidate","score":1}]}}}' WHERE run_id IN (SELECT run_id FROM check_items WHERE position=0);
         UPDATE runs SET status='completed'`); err != nil {
 		t.Fatal(err)
 	}
@@ -261,8 +270,8 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	}
 	queued := latest[0].Rounds[0].Accounts
 	if len(queued) != 3 || len(queued[0].Fingerprints) != 1 || queued[0].Fingerprints[0].Status != "queued" ||
-		queued[0].Pelican == nil || queued[0].Pelican.Status != "queued" || queued[0].Pelican.Preview != 0 ||
-		queued[1].Pelican != nil || len(queued[1].Fingerprints) != 0 {
+		len(queued[0].Questions) != 1 || queued[0].Questions[0].Status != "queued" || queued[0].Questions[0].Preview != 0 ||
+		len(queued[1].Questions) != 0 || len(queued[1].Fingerprints) != 0 {
 		t.Fatalf("queued and skipped projections: %+v", queued)
 	}
 	w := request("GET", "/internal/checks?date=2026-01-02&group_id=1", "", nil)
@@ -284,13 +293,13 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 		t.Fatal(rounds)
 	}
 	a := rounds[1].Accounts[0]
-	if a.Pelican == nil || a.Pelican.Preview == 0 || len(a.Fingerprints) != 1 || len(a.Fingerprints[0].Ranking) != 1 || *a.Fingerprints[0].Probability != .92 {
+	if len(a.Questions) != 1 || a.Questions[0].Preview == 0 || len(a.Fingerprints) != 1 || len(a.Fingerprints[0].Ranking) != 1 || *a.Fingerprints[0].Probability != .92 {
 		t.Fatal(a)
 	}
 	preview := func(id int64) *httptest.ResponseRecorder {
 		return request("GET", fmt.Sprintf("/internal/checks/preview/%d", id), "", nil)
 	}
-	w = preview(a.Pelican.Preview)
+	w = preview(a.Questions[0].Preview)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "public-pelican") || !strings.Contains(w.Header().Get("Content-Security-Policy"), "sandbox allow-scripts") {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -299,10 +308,10 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 		t.Fatal("private result leaked", err)
 	}
 	var run string
-	if err = db.QueryRowContext(ctx, "SELECT run_id FROM results WHERE id=?", a.Pelican.Preview).Scan(&run); err != nil {
+	if err = db.QueryRowContext(ctx, "SELECT run_id FROM results WHERE id=?", a.Questions[0].Preview).Scan(&run); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.store.deleteRuns(ctx, []string{run}); err != nil || preview(a.Pelican.Preview).Code != 404 {
+	if err := s.store.deleteRuns(ctx, []string{run}); err != nil || preview(a.Questions[0].Preview).Code != 404 {
 		t.Fatal("deleted preview", err)
 	}
 }
@@ -330,7 +339,7 @@ func TestQueuedCheckRevalidatesAccount(t *testing.T) {
 		return Result{Status: "completed"}
 	}
 	worker := accountWorker{Engine: s.engine, scheduledRun: runs[0].ID}
-	ask := func() string { return worker.ask(ctx, a.ID, p.Settings, *p.Pelican).Status }
+	ask := func() string { return worker.ask(ctx, a.ID, p.Settings, runs[0].Suite.Questions[0]).Status }
 	a.Schedulable = false
 	if ask() != "interrupted" {
 		t.Error("request reached stopped account")

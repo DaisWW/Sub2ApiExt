@@ -63,7 +63,7 @@ function renderQuestions() {
     const prompt = el('textarea', { 'aria-label': `第 ${i + 1} 题问题内容`, spellcheck: 'false' }); prompt.value = q.prompt; prompt.oninput = () => { q.prompt = prompt.value; dirty(); }; box.append(top, prompt); container.append(box);
   });
 }
-async function saveSuite() { state.suite.name = $('#suite-name').value; const suite = await api('suites', { method: 'POST', body: JSON.stringify(state.suite) }); state.suite = suite; state.suites = await api('suites'); fillSuites(); $('#suite-state').textContent = '已保存'; return suite; }
+async function saveSuite() { state.suite.name = $('#suite-name').value; const suite = await api('suites', { method: 'POST', body: JSON.stringify(state.suite) }); state.suite = suite; state.suites = await api('suites'); fillSuites(); renderQuestions(); $('#suite-state').textContent = '已保存'; return suite; }
 function accountType(type) { return type === 'api_key' ? 'apikey' : type === 'setup_token' ? 'setup-token' : type; }
 function accountStatus(a, now = Date.now()) {
   if (a.status !== 'active') return a.status === 'disabled' ? 'inactive' : a.status;
@@ -465,7 +465,7 @@ $('#suite-select').onchange = () => { const suite = state.suites.find((s) => s.i
 $('#suite-name').oninput = dirty;
 $('#new-suite').onclick = () => editSuite({ id: '', name: '新题组', questions: [{ name: '问题 1', prompt: '', format: 'text' }] });
 $('#copy-suite').onclick = () => { state.suite.name = $('#suite-name').value; editSuite({ ...structuredClone(state.suite), id: '', name: `${state.suite.name}（副本）` }); };
-$('#delete-suite').onclick = guard(async () => { if (!state.suite.id) return; if (!confirm('删除此题组？已创建的任务和历史结果会保留。')) return; await api(`suites/${state.suite.id}`, { method: 'DELETE' }); state.suites = await api('suites'); editSuite(state.suites[0] || blankSuite()); });
+$('#delete-suite').onclick = guard(async () => { if (!state.suite.id) return; if (!confirm('删除此题组？引用这些题目的定时计划将暂停，历史结果会保留。')) return; await api(`suites/${state.suite.id}`, { method: 'DELETE' }); state.suites = await api('suites'); editSuite(state.suites[0] || blankSuite()); });
 $('#add-question').onclick = () => { state.suite.questions.push({ name: `问题 ${state.suite.questions.length + 1}`, prompt: '', format: 'text' }); renderQuestions(); dirty(); estimate(); };
 $('#save-suite').onclick = guard(async () => { await saveSuite(); notice('题组已保存，下次可以直接使用'); });
 $('#use-suite').onclick = guard(async () => { const suite = await saveSuite(); state.testSuiteID = suite.id; document.querySelector('[name="eval-mode"][value="suite"]').checked = true; fillSuites(); tab('compose'); notice('题组已保存，选择账户后即可开始测试'); });

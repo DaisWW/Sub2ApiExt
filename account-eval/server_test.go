@@ -85,7 +85,7 @@ func TestAdminBoundarySnapshotsRetryAndMarks(t *testing.T) {
 		t.Fatal("account not deduplicated")
 	}
 	suite.Questions[0].Prompt = "edited"
-	s.saveSuite(context.Background(), suite)
+	s.saveSuite(context.Background(), &suite)
 	got, _ := s.run(context.Background(), run.ID)
 	if got.Suite.Questions[0].Prompt != "full prompt" {
 		t.Fatal("run changed when suite edited")

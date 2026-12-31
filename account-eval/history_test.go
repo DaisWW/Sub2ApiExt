@@ -78,7 +78,7 @@ func TestHistoryDeletion(t *testing.T) {
 	}
 
 	finished := add("completed")
-	if err := s.saveSuite(ctx, finished.Suite); err != nil {
+	if err := s.saveSuite(ctx, &finished.Suite); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

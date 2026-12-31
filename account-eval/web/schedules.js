@@ -25,7 +25,7 @@ async function loadSchedules() {
   status.textContent = '正在读取检测计划…';
   form.inert = true;
   try {
-    const { items } = await api('schedules');
+    const [{ items }, suites] = await Promise.all([api('schedules'), api('suites')]);
     const groups = new Map(state.groups.map((g) => [g.id, g]));
     for (const plan of items) {
       const id = plan.group_id;
@@ -45,7 +45,7 @@ async function loadSchedules() {
       picker.append(el('option', { value: g.id }, `${g.name}${g.disabled ? '（主站不可用）' : ''} · ${detail}`));
     }
     picker.value = groups.has(selected) ? selected : groups.keys().next().value;
-    picker.onchange = () => editSchedule(groups.get(Number(picker.value)), groups);
+    picker.onchange = () => editSchedule(groups.get(Number(picker.value)), groups, suites);
     picker.onchange();
     status.hidden = true;
     form.hidden = false;
@@ -55,16 +55,36 @@ async function loadSchedules() {
   } finally { form.inert = false; }
 }
 
+function fillScheduleQuestions(suites, ids) {
+  const box = $('#schedule-questions'), missing = new Set(ids);
+  box.replaceChildren();
+  box.scrollTop = 0;
+  function addQuestion(list, id, name, format, checked) {
+    const label = el('label', { class: 'fp-check' });
+    const input = el('input', { type: 'checkbox', name: 'question_ids', value: id });
+    input.checked = checked;
+    label.append(input, name, el('small', {}, format));
+    list.append(label);
+  }
+  for (const suite of suites) {
+    const list = el('fieldset');
+    list.append(el('legend', {}, suite.name));
+    for (const q of suite.questions) addQuestion(list, q.id, q.name, q.format === 'text' ? '文本' : q.format.toUpperCase(), missing.delete(q.id));
+    box.append(list);
+  }
+  $('#schedule-question-hint').textContent = suites.length ? '可跨题组多选，改题后下一轮生效。' : '暂无已保存的题目，请先前往题库保存题组。';
+  if (missing.size) {
+    const list = el('fieldset', { class: 'missing' });
+    list.append(el('legend', {}, '题目已失效，取消勾选并保存即可移除'));
+    for (const id of missing) addQuestion(list, id, id, '失效', true);
+    box.prepend(list);
+  }
+  return missing;
+}
+
 function fillScheduleForm(group, groups) {
   const saved = group.plan, settings = saved?.settings;
   const fp = settings?.fingerprint || { count: 3, rounds: 1, parallel: 3 };
-  const choices = [{ source: '默认', question: blankSuite().questions[0] }];
-  if (saved?.pelican) choices.unshift({ source: '已保存快照', question: saved.pelican });
-  for (const suite of state.suites) {
-    for (const question of suite.questions) {
-      if (question.format === 'html') choices.push({ source: suite.name, question });
-    }
-  }
   const enabled = $('#schedule-enabled'), run = $('#schedule-run'), copy = $('#schedule-copy');
   enabled.checked = !!saved?.enabled && !group.disabled;
   enabled.disabled = !!group.disabled;
@@ -78,8 +98,6 @@ function fillScheduleForm(group, groups) {
   $('#schedule-rounds').value = fp.rounds;
   $('#schedule-parallel').value = fp.parallel;
   $('#schedule-strict').checked = !!fp.strict;
-  $('#schedule-pelican').checked = !saved || !!saved.pelican;
-  $('#schedule-question').replaceChildren(...choices.map(({ source, question }, i) => el('option', { value: i }, source + ' · ' + question.name)));
   $('#schedule-concurrency').value = settings?.concurrency ?? 4;
   $('#schedule-timeout').value = settings?.timeout_seconds ?? 1200;
   $('#schedule-max-tokens').value = settings?.max_tokens ?? 0;
@@ -100,18 +118,17 @@ function fillScheduleForm(group, groups) {
   }
   copy.hidden = !!group.disabled || !extras.children.length;
   copy.open = false;
-  return choices;
 }
 
-function readScheduleForm(settings, choices) {
+function readScheduleForm(settings) {
   const fingerprint = $('#schedule-fp').checked ? {
     count: Number($('#schedule-count').value), rounds: Number($('#schedule-rounds').value),
     parallel: Number($('#schedule-parallel').value), strict: $('#schedule-strict').checked
   } : null;
-  const pelican = $('#schedule-pelican').checked ? choices[$('#schedule-question').value].question : null;
   return {
     enabled: $('#schedule-enabled').checked, weekdays: checkedValues($('#schedule-days')), start: $('#schedule-start').value, end: $('#schedule-end').value,
-    interval_minutes: Number($('#schedule-interval').value), pelican,
+    interval_minutes: Number($('#schedule-interval').value),
+    question_ids: [...$('#schedule-questions').querySelectorAll('input:checked')].map((input) => input.value),
     settings: { models: settings.models, protocols: settings.protocols, fingerprint,
       reasoning: $('#schedule-reasoning-label').hidden ? settings.reasoning : $('#schedule-reasoning').value,
       concurrency: Number($('#schedule-concurrency').value), timeout_seconds: Number($('#schedule-timeout').value), max_tokens: Number($('#schedule-max-tokens').value) }
@@ -124,22 +141,24 @@ function updateScheduleEstimate(plan, accounts) {
   for (const a of accounts) if (accountStatus(a, now) === 'active') total++;
   const f = plan.settings.fingerprint;
   const { count, times } = schedulePreview(plan.start, plan.end, plan.interval_minutes);
-  const requests = count * total * ((f ? f.count * f.rounds : 0) + Number(!!plan.pelican));
+  const requests = count * total * ((f ? f.count * f.rounds : 0) + plan.question_ids.length);
   const issue = !plan.weekdays.length ? '请至少选择一天' : !count ? '开始时间须早于结束时间，间隔为 1–1440 分钟' :
-    !f && !plan.pelican ? '请至少选择一个检测项目' : f && !$('#schedule-rounds').validity.valid ? '检测轮数应为 1–20 的整数' : '';
+    plan.question_ids.length > 100 ? '每个计划最多选择 100 道题' :
+    !f && !plan.question_ids.length ? '请勾选指纹识别或至少一道题' : f && !$('#schedule-rounds').validity.valid ? '检测轮数应为 1–20 的整数' : '';
   $('#schedule-estimate').textContent = issue ||
     `${plan.enabled ? '' : '启用后 · '}每个执行日 ${count} 轮 · 当前 ${total} 个可用账户 · 约 ${requests} 次请求`;
   $('#schedule-times').replaceChildren(...(issue ? [] : times.map((t) => el('span', {}, t))));
   $('#schedule-save').disabled = !!issue;
 }
 
-function editSchedule(group, groups) {
+function editSchedule(group, groups, suites) {
   const form = $('#schedule-form'), run = $('#schedule-run'), save = $('#schedule-save'), extras = $('#schedule-groups');
   const saved = group.plan?.settings;
   const settings = { models: { ...saved?.models }, protocols: { ...saved?.protocols }, reasoning: saved?.reasoning ?? 'max' };
   const selections = new Map(Object.entries(settings.models));
-  const choices = fillScheduleForm(group, groups);
-  const read = () => readScheduleForm(settings, choices);
+  fillScheduleForm(group, groups);
+  const missing = fillScheduleQuestions(suites, group.plan?.question_ids);
+  if (missing.size) run.disabled = true;
   const selected = () => [group, ...checkedValues(extras).map((id) => groups.get(id))];
   let accounts;
   function renderScope() {
@@ -164,14 +183,15 @@ function editSchedule(group, groups) {
     if (Number(parallel.value) > count) parallel.value = count;
     $('#schedule-strict').disabled = count !== 3;
     if (count !== 3) $('#schedule-strict').checked = false;
-    const plan = read();
+    const plan = readScheduleForm(settings);
     $('#schedule-fp-options').hidden = $('#schedule-fp-options').disabled = !plan.settings.fingerprint;
-    $('#schedule-pelican-options').hidden = !plan.pelican;
-    $('#schedule-prompt').textContent = plan.pelican?.prompt || '';
-    if (!group.disabled) return updateScheduleEstimate(plan, accounts);
-    $('#schedule-estimate').textContent = '主站分组不可用，仅可停用原计划';
+    $('#schedule-question-count').textContent = `题库 · 已选 ${plan.question_ids.length} 题`;
+    const invalid = plan.question_ids.some((id) => missing.has(id));
+    save.formNoValidate = !!group.disabled || invalid;
+    if (!save.formNoValidate) return updateScheduleEstimate(plan, accounts);
+    $('#schedule-estimate').textContent = group.disabled ? '主站分组不可用，仅可停用原计划' : '请移除失效题目后重新选题，也可单独停用原计划。';
     $('#schedule-times').replaceChildren();
-    save.disabled = false;
+    save.disabled = !group.disabled && (plan.enabled || selected().length > 1);
   }
 
   form.oninput = (event) => {
@@ -187,7 +207,7 @@ function editSchedule(group, groups) {
     if (form.inert || save.disabled) return;
     const targets = selected();
     if (targets.length > 1 && !confirm(`将覆盖以下 ${targets.length} 个分组的计划和启用状态，确认保存？\n` + targets.map((g) => g.name).join('、'))) return;
-    const schedule = group.disabled ? { ...group.plan, enabled: false } : read();
+    const schedule = save.formNoValidate ? { ...group.plan, enabled: false } : readScheduleForm(settings);
     form.inert = true;
     try {
       await api('schedules', { method: 'PUT', body: JSON.stringify({ group_ids: targets.map((g) => g.id), schedule }) });
@@ -206,3 +226,4 @@ function editSchedule(group, groups) {
 }
 
 $('#schedule-refresh').onclick = guard(loadSchedules);
+$('#schedule-library').onclick = () => tab('library');

@@ -29,6 +29,9 @@ func openStore(ctx context.Context, path string) (*Store, error) {
 	`+scheduleSchema+`
 	UPDATE results SET status='interrupted' WHERE status IN ('queued','running') AND run_id IN (SELECT id FROM runs WHERE status IN ('running','cancelling'));
 	UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');`)
+	if err == nil {
+		err = migrateQuestions(ctx, db)
+	}
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -37,7 +40,10 @@ func openStore(ctx context.Context, path string) (*Store, error) {
 }
 
 func (s *Store) suites(ctx context.Context) ([]Suite, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT data FROM suites ORDER BY rowid`)
+	return readSuites(s.db.QueryContext(ctx, "SELECT data FROM suites ORDER BY rowid"))
+}
+
+func readSuites(rows *sql.Rows, err error) ([]Suite, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -57,12 +63,52 @@ func (s *Store) suites(ctx context.Context) ([]Suite, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) saveSuite(ctx context.Context, v Suite) error {
+var errQuestionID = errors.New("题目编号重复或已失效，请刷新题库")
+
+func (s *Store) saveSuite(ctx context.Context, v *Suite) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Only the current suite can retain an ID. Copies and new questions always
+	// get fresh IDs so they cannot take over another schedule's references.
+	var raw []byte
+	err = tx.QueryRowContext(ctx, "SELECT data FROM suites WHERE id=?", v.ID).Scan(&raw)
+	existing := err == nil
+	ids := make(map[string]bool)
+	if existing {
+		var saved Suite
+		if err := json.Unmarshal(raw, &saved); err != nil {
+			return err
+		}
+		for _, q := range saved.Questions {
+			ids[q.ID] = true
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	for i := range v.Questions {
+		q := &v.Questions[i]
+		if !existing || q.ID == "" {
+			q.ID = newID()
+		} else if !ids[q.ID] {
+			return errQuestionID
+		}
+		delete(ids, q.ID)
+	}
+	if err := writeSuite(ctx, tx, *v); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeSuite(ctx context.Context, tx *sql.Tx, v Suite) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO suites(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, v.ID, string(b))
+	_, err = tx.ExecContext(ctx, `INSERT INTO suites(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, v.ID, string(b))
 	return err
 }
 
@@ -189,11 +235,10 @@ func (s *Store) deleteRuns(ctx context.Context, ids []string) error {
 		}
 		// Remove the member snapshot when the final shared batch is deleted.
 		// Keep the slot itself to prevent a restart from charging it again.
-		if _, err := tx.ExecContext(ctx, `DELETE FROM check_members WHERE round_id IN (
-            SELECT round_id FROM check_members
-            WHERE round_id IN (SELECT round_id FROM check_members WHERE fp=?1 OR pelican=?1)
-            GROUP BY round_id HAVING count(NULLIF(fp,?1)) + count(NULLIF(pelican,?1))=0
-        ) OR (fp=?1 AND pelican IS NULL) OR (pelican=?1 AND fp IS NULL)`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM check_members AS m
+            WHERE m.round_id IN (SELECT round_id FROM check_items WHERE run_id=?1)
+            AND NOT EXISTS (SELECT 1 FROM check_items i WHERE i.round_id=m.round_id
+                AND (m.skipped<>'' OR i.account_id=m.account_id) AND i.run_id<>?1)`, id); err != nil {
 			return fmt.Errorf("删除定时检测快照: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM results WHERE run_id=?`, id); err != nil {
