@@ -13,6 +13,7 @@ function setup(items = []) {
     return {
       ...attrs, tag, textContent, children: [], validity: { valid: true },
       append(...nodes) { this.children.push(...nodes); },
+      contains(node) { return this.children.some((child) => child.children?.includes(node)); },
       prepend(...nodes) { this.children.unshift(...nodes); },
       replaceChildren(...nodes) { this.children = nodes; this.value = nodes[0]?.value; },
       querySelectorAll() { return this.children.flatMap((child) => child.children.filter((n) => n.checked)); },
@@ -44,11 +45,23 @@ function setup(items = []) {
 }
 
 test('schedule starts at the configured time and excludes the end', () => {
-  const { scheduleTimes } = setup().context;
-  assert.deepEqual([...scheduleTimes('08:00', '22:00', 120)], ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00']);
-  assert.deepEqual([...scheduleTimes('09:15', '11:00', 55)], ['09:15', '10:10']);
-  for (const interval of [0, -1, 1.5, 1441]) assert.equal(scheduleTimes('08:00', '22:00', interval).length, 0);
-  assert.equal(scheduleTimes('22:00', '08:00', 30).length, 0);
+  const { schedulePreview } = setup().context;
+  assert.deepEqual([...schedulePreview('08:00', '22:00', 120).times], ['08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00']);
+  assert.deepEqual([...schedulePreview('09:15', '11:00', 55).times], ['09:15', '10:10']);
+  for (const interval of [0, -1, 1.5, 1441]) assert.equal(schedulePreview('08:00', '22:00', interval).count, 0);
+  assert.equal(schedulePreview('22:00', '08:00', 30).count, 0);
+});
+
+test('minute intervals keep the exact request count with a bounded preview', async () => {
+  const { context, $, form } = setup();
+  await context.loadSchedules();
+  $('#schedule-start').value = '00:00';
+  $('#schedule-end').value = '23:59';
+  $('#schedule-interval').value = 1;
+  form.oninput({ target: $('#schedule-interval') });
+  assert.match($('#schedule-estimate').textContent, /1439 轮.*5756 次请求/);
+  assert.deepEqual([...context.schedulePreview('00:00', '23:59', 1).times], ['00:00', '00:01', '00:02', '00:03', '00:04', '00:05', '00:06', '00:07', '…', '23:58']);
+  assert.equal($('#schedule-times').children.length, 10);
 });
 
 test('defaults are off, use group models and estimate eligible unique accounts before saving', async () => {
@@ -64,7 +77,7 @@ test('defaults are off, use group models and estimate eligible unique accounts b
   assert.deepEqual(schedule.weekdays, [1, 2, 3, 4, 5, 6, 7]);
   assert.equal(schedule.pelican.name, '鹈鹕骑自行车');
   $('#schedule-groups').children[0].children[0].checked = true;
-  $('#schedule-groups').onchange();
+  $('#schedule-form').oninput({ target: $('#schedule-groups').children[0].children[0] });
   assert.match($('#schedule-estimate').textContent, /2 个可用账户.*56 次请求/);
   await save();
   assert.deepEqual(requests[1][2].group_ids, [7, 8]);
@@ -90,4 +103,48 @@ test('saved snapshot and pinned model survive editing and manual check only uses
   assert.deepEqual(saved.weekdays, [2]);
   assert.deepEqual(saved.pelican, plan.pelican);
   assert.equal(saved.settings.fingerprint.count, 3);
+});
+
+test('estimate follows the expiry of a temporary limit during editing', async () => {
+  const { context, $, form } = setup();
+  const reset = Date.UTC(2026, 0, 2);
+  context.state.accounts[0].rate_limit_reset_at = new Date(reset).toISOString();
+  context.Date = class extends Date { static now() { return reset - 1; } };
+  await context.loadSchedules();
+  assert.match($('#schedule-estimate').textContent, /0 个可用账户/);
+  context.Date = class extends Date { static now() { return reset; } };
+  form.oninput({ target: $('#schedule-interval') });
+  assert.match($('#schedule-estimate').textContent, /1 个可用账户/);
+});
+
+test('deleted group can only disable the saved plan and cannot run', async () => {
+  const plan = { group_id: 91, enabled: true, weekdays: [3], start: '08:30', end: '11:15', interval_minutes: 45,
+    pelican: { name: '原题', prompt: '原提示词', format: 'html' },
+    settings: { models: { openai: 'pinned' }, concurrency: 2, timeout_seconds: 90, max_tokens: 0, reasoning: 'max' } };
+  const { context, $, requests, save } = setup([plan]);
+  await context.loadSchedules();
+  $('#schedule-group').value = plan.group_id;
+  $('#schedule-group').onchange();
+  assert.equal($('#schedule-enabled').disabled, true);
+  assert.equal($('#schedule-copy').hidden, true);
+  assert.equal($('#schedule-save').formNoValidate, true);
+  await $('#schedule-run').onclick();
+  $('#schedule-start').value = '09:00';
+  await save();
+  assert.deepEqual(requests, [['schedules', 'PUT', { group_ids: [91], schedule: { ...plan, enabled: false } }]]);
+});
+
+test('batch save confirms targets and rejects duplicate submits while pending', async () => {
+  const { context, $, form, requests, save } = setup();
+  await context.loadSchedules();
+  const extra = $('#schedule-groups').children[0].children[0];
+  extra.checked = true;
+  form.oninput({ target: extra });
+  context.confirm = (text) => { assert.match(text, /A、B/); return false; };
+  await save();
+  assert.equal(requests.length, 0);
+  context.confirm = () => true;
+  await Promise.all([save(), save()]);
+  assert.equal(requests.length, 1);
+  assert.equal(form.inert, false);
 });
