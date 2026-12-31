@@ -151,7 +151,9 @@ test('history uses the selected group and account and opens only the chosen roun
   const requests = [];
   const { panel, element, list } = setup((path) => {
     requests.push(path);
-    return { groups: [requests.length === 1 ? group : { ...group, rounds: [{ at, accounts: [earlier] }] }] };
+    return { groups: [requests.length === 1 ? group : { ...group, rounds: [
+      { at, accounts: [accounts[0]] }, { at, manual: true, accounts: [earlier] }
+    ] }] };
   });
   await panel.load();
   list.trigger('click', selectRow('detail'));
@@ -159,8 +161,10 @@ test('history uses the selected group and account and opens only the chosen roun
   await content.onclick({ target: selectRow('history') });
   const [history] = content.children;
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
-  assert.match(history.innerHTML, /旧题 &lt;old&gt; · 已完成/);
-  history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
+  assert.doesNotMatch(history.innerHTML, /<caption>|<old>|<svg>/);
+  assert.match(history.innerHTML, /08:00 · 手动<small>&lt;old&gt;/);
+  assert.match(history.innerHTML, /已完成<small>旧题 &lt;old&gt;/);
+  history.onclick({ target: { closest: () => ({ dataset: { index: '1' } }) } });
   assert.match(element('#checkTime').textContent, /<old>/);
   content.onclick({ target: selectRow('preview') });
   assert.equal(content.children[1].src, '/api/v1/monitor/checks/preview/55');
@@ -249,7 +253,7 @@ test('waiting and retrying checks stay active and previous results stay separate
   assert.match(list.innerHTML, /没有符合筛选条件/);
 });
 
-test('history opens from the account row with escaped attempts and cumulative times counted once', async () => {
+test('history summarizes retries once and keeps individual attempts in the selected details', async () => {
   const last = { at: '2026-12-30T00:02:21Z', status: 'completed', duration_ms: 50 };
   const member = { ...accounts[0],
     fingerprints: [{ ...fp, attempts: [firstAttempt, last], duration_ms: 300 }],
@@ -268,14 +272,62 @@ test('history opens from the account row with escaped attempts and cumulative ti
   await list.trigger('click', selectRow('history'));
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
   const [history] = element('#checkContent').children;
-  assert.match(history.innerHTML, /累计耗时 0\.6s/);
-  assert.match(history.innerHTML, /题 &lt;1&gt; · 2 次尝试 · 累计耗时 0\.3s/);
-  assert.match(history.innerHTML, /08:02:21 · 已中断 · 0\.05s/);
-  assert.match(history.innerHTML, /连接超时 &lt;x&gt;/);
-  assert.doesNotMatch(history.innerHTML, /<1>|<x>/);
+  assert.match(history.innerHTML, /<th>累计耗时<\/th>/);
+  assert.match(history.innerHTML, />0\.6s<\/td>/);
+  assert.match(history.innerHTML, /重试成功 · 匹配/);
+  assert.match(history.innerHTML, /check-failed">最终失败/);
+  assert.match(history.innerHTML, /题 &lt;1&gt;/);
+  assert.doesNotMatch(history.innerHTML, /次尝试|连接超时|<details|<1>|<x>/);
   history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
-  assert.match(element('#checkContent').innerHTML, /<details class="check-attempts">/);
-  assert.match(element('#checkContent').innerHTML, /2 次尝试 · 累计耗时 0\.3s/);
+  const detail = element('#checkContent').innerHTML;
+  assert.match(detail, /<details class="check-attempts">/);
+  assert.match(detail, /2 次尝试 · 累计耗时 0\.3s/);
+  assert.match(detail, /08:02:21 · 已中断 · 0\.05s/);
+  assert.match(detail, /连接超时 &lt;x&gt;/);
+  assert.doesNotMatch(detail, /<1>|<x>/);
+});
+
+test('history shows shared fields once and distinguishes ranking, waiting, review and skipped rounds', async () => {
+  const account = { ...accounts[0], model: fp.leader };
+  const rounds = [
+    { ...account, fingerprints: [{ ...fp, attempts: [{ ...firstAttempt, status: 'completed' }] }] },
+    { ...account, fingerprints: [{ status: 'completed' }], questions: [{ ...html, preview_id: 0 }] },
+    { ...account, fingerprints: [waiting], questions: [{ ...html, status: 'running' }] },
+    { ...account, fingerprints: [fp, fp], questions: [html, html] },
+    { model: account.model, skipped: '停用 <x>' }
+  ].map((a) => ({ at, accounts: [a] }));
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds }] }));
+  await panel.load();
+  await list.trigger('click', selectRow('history'));
+  const source = element('#checkContent').children[0].innerHTML;
+  assert.match(element('#checkTime').textContent, /最近 5 次/);
+  assert.equal(source.match(/<tr data-index=/g).length, 5);
+  assert.equal(source.match(/Model &lt;x&gt;/g).length, 1);
+  assert.equal(source.match(/风车 &lt;svg&gt;/g).length, 1);
+  assert.match(source, /check-complete">匹配<\/td>\s*<td[^>]*>80\.00%/);
+  assert.match(source, /check-review">仅排名<\/td>\s*<td[^>]*>—/);
+  assert.match(source, /check-review">待复核/);
+  assert.match(source, /check-active">等待重试/);
+  assert.match(source, /check-active">执行中/);
+  assert.match(source, /2\/2 轮匹配/);
+  assert.match(source, /已完成 2\/2 题/);
+  assert.match(source, /已跳过 · 停用 &lt;x&gt;/);
+  assert.doesNotMatch(source, /次尝试|<x>|<svg>|<iframe/);
+});
+
+test('history can retry failed reads and display an empty result', async () => {
+  let calls = 0;
+  const { panel, list, element } = setup(() => {
+    if (++calls === 2) throw Error('offline');
+    return { groups: calls === 1 ? [group] : [] };
+  });
+  await panel.load();
+  await list.trigger('click', selectRow('history'));
+  const content = element('#checkContent');
+  assert.match(content.children[0].innerHTML, /点击重试/);
+  await content.children[0].onclick();
+  assert.match(content.children[0].textContent, /暂无检测历史/);
+  assert.doesNotMatch(element('#checkTime').textContent, /最近 0 次/);
 });
 
 test('a late history response cannot replace a reopened dialog', async () => {
