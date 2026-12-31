@@ -78,10 +78,15 @@ test('account details escape ranking names, preview is opt-in and removed on clo
   assert.match(content.innerHTML, /有效样本 3\/3/);
   assert.doesNotMatch(content.innerHTML, /<iframe/);
   content.onclick({ target: selectRow('preview') });
-  assert.equal(content.children[1].src, '/api/v1/monitor/checks/preview/61');
-  assert.equal(content.children[1].sandbox, 'allow-scripts');
-  element('#closeCheck').trigger('click');
+  assert.equal(content.children[0].src, '/api/v1/monitor/checks/preview/61');
+  assert.equal(content.children[0].sandbox, 'allow-scripts');
+  element('#closeCheck').onclick();
+  assert.match(content.innerHTML, /有效样本 3\/3/);
+  element('#closeCheck').onclick();
   assert.equal(content.children.length, 0);
+  list.trigger('click', selectRow('preview'));
+  element('#closeCheck').onclick();
+  assert.equal(element('#checkDialog').open, false);
 });
 
 test('the most recent request wins and date history can switch to a previous round', async () => {
@@ -173,14 +178,15 @@ test('history uses the selected group and account and opens only the chosen roun
   content.scrollTop = 120;
   for (const args of [['preview', '0'], []]) {
     clickHistory(history, '1', ...args);
-    const [back, frame] = content.children;
-    assert.equal(back.textContent, '返回账户历史');
+    assert.equal(content.children.length, 1);
+    const [frame] = content.children;
     assert.equal(frame.src, '/api/v1/monitor/checks/preview/55');
     assert.equal(frame.sandbox, 'allow-scripts');
     assert.equal(frame.referrerPolicy, 'no-referrer');
     assert.equal(content.onclick, null);
     content.scrollTop = 0;
-    back.onclick();
+    element('#closeCheck').onclick();
+    assert.equal(element('#checkDialog').open, true);
     assert.equal(content.children[0], history);
     assert.equal(content.scrollTop, 120);
     assert.match(element('#checkTime').textContent, /最近 2 次/);
@@ -189,13 +195,16 @@ test('history uses the selected group and account and opens only the chosen roun
   assert.match(element('#checkTime').textContent, /<old>/);
   assert.match(content.innerHTML, /旧题 &lt;old&gt;/);
   content.onclick({ target: selectRow('preview') });
-  assert.equal(content.children[1].src, '/api/v1/monitor/checks/preview/55');
-  content.children[0].onclick();
-  assert.match(content.innerHTML, /返回账户历史/);
-  await content.onclick({ target: selectRow('history') });
+  assert.equal(content.children[0].src, '/api/v1/monitor/checks/preview/55');
+  let prevented = false;
+  element('#checkDialog').oncancel({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
   assert.equal(content.children[0], history);
+  assert.equal(element('#checkDialog').oncancel, null);
   await panel.load({ silent: true });
   assert.equal(requests.length, 2);
+  element('#closeCheck').onclick();
+  assert.equal(element('#checkDialog').open, false);
 });
 
 test('each HTML question opens its own sandboxed preview and returns to the same set', async () => {
@@ -210,12 +219,12 @@ test('each HTML question opens its own sandboxed preview and returns to the same
   for (const [i, q] of questions.entries()) {
     assert.match(content.innerHTML, new RegExp(`data-action="preview" data-index="${i}"`));
     content.onclick({ target: selectRow('preview', String(i)) });
-    const [back, frame] = content.children;
+    const [frame] = content.children;
     assert.equal(frame.src, '/api/v1/monitor/checks/preview/' + q.preview_id);
     assert.equal(frame.sandbox, 'allow-scripts');
     assert.equal(frame.referrerPolicy, 'no-referrer');
     assert.ok(frame.title.includes(q.name));
-    back.onclick();
+    element('#closeCheck').onclick();
     assert.match(content.innerHTML, /风车 &lt;svg&gt;/);
     assert.match(content.innerHTML, /钟表/);
   }
@@ -271,7 +280,7 @@ test('waiting and retrying checks stay active and previous results stay separate
   assert.match(content.innerHTML, /上轮参考/);
   assert.match(content.innerHTML, /08:01:15 · 请求失败 · .*连接超时 &lt;x&gt;/);
   assert.doesNotMatch(content.innerHTML, /<x>|data-action="preview"/);
-  element('#closeCheck').trigger('click');
+  element('#closeCheck').onclick();
   element('#checkStatus').value = 'failed';
   element('#checkStatus').trigger('change');
   assert.match(list.innerHTML, /没有符合筛选条件/);
@@ -344,9 +353,9 @@ test('history repeats the model and question per round and distinguishes ranking
     [['0', '查看预览'], ['1', '风车 &lt;svg&gt;'], ['2', '钟表']]);
   for (const [index, id] of [['1', 61], ['2', 88]]) {
     clickHistory(history, '3', 'preview', index);
-    const [back, frame] = content.children;
+    const [frame] = content.children;
     assert.equal(frame.src, '/api/v1/monitor/checks/preview/' + id);
-    back.onclick();
+    element('#closeCheck').onclick();
     assert.equal(content.children[0], history);
   }
   clickHistory(history, '3');
@@ -376,7 +385,7 @@ test('a late history response cannot replace a reopened dialog', async () => {
   await panel.load();
   const pending = list.trigger('click', selectRow('history'));
   await Promise.resolve();
-  element('#closeCheck').trigger('click');
+  element('#closeCheck').onclick();
   list.trigger('click', selectRow('detail'));
   resolve({ groups: [] });
   await pending;

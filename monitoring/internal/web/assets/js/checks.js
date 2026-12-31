@@ -255,12 +255,12 @@ export class ChecksPanel {
       const round = this.#round(group);
       const account = round.accounts.find((a) => String(a.account_id) === target.closest('tr').dataset.account);
       if (target.dataset.action === 'history') return showHistory(group.group_id, account);
-      const openDetail = () => showDetail(group.group_id, round.at, account);
-      if (target.dataset.action === 'preview') showPreview(round.at, account, questionsOf(account)[target.dataset.index], openDetail);
-      else openDetail();
+      if (target.dataset.action === 'preview') showPreview(round.at, account, questionsOf(account)[target.dataset.index]);
+      else showDetail(group.group_id, round.at, account);
     });
-    $('#closeCheck').addEventListener('click', () => $('#checkDialog').close());
     $('#checkDialog').addEventListener('close', () => {
+      $('#closeCheck').onclick = null;
+      $('#checkDialog').oncancel = null;
       $('#checkContent').replaceChildren();
       $('#checkContent').onclick = null;
     });
@@ -314,8 +314,16 @@ export class ChecksPanel {
   }
 }
 
-function openDialog(at, a, title) {
+function openDialog(at, a, title, onBack) {
   const dialog = $('#checkDialog');
+  const close = $('#closeCheck');
+  close.title = onBack ? '返回上一级' : '关闭检测详情';
+  close.setAttribute('aria-label', close.title);
+  close.onclick = onBack || (() => dialog.close());
+  dialog.oncancel = onBack ? (event) => {
+    event.preventDefault();
+    onBack();
+  } : null;
   $('#checkTime').textContent = at ? `${time(at)} · ${a.model || '—'}` : '北京时间';
   $('#checkTitle').textContent = `${a.name} · ${title}`;
   if (!dialog.open) dialog.showModal();
@@ -324,28 +332,24 @@ function openDialog(at, a, title) {
   return content;
 }
 
-function showPreview(at, a, q, onBack, backLabel = '返回账户详情') {
-  const content = openDialog(at, a, q.name + ' · 预览');
-  const back = document.createElement('button');
-  back.className = 'check-link';
-  back.textContent = backLabel;
-  back.onclick = onBack;
+function showPreview(at, a, q, onBack) {
+  const content = openDialog(at, a, q.name + ' · 预览', onBack);
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.referrerPolicy = 'no-referrer';
   frame.title = $('#checkTitle').textContent;
   frame.src = endpoint + '/preview/' + Number(q.preview_id);
-  content.replaceChildren(back, frame);
+  content.replaceChildren(frame);
 }
 
 function showDetail(groupID, at, a, backToHistory) {
-  const content = openDialog(at, a, '账户详情');
-  content.innerHTML = detail(a) + `<button class="check-link" data-action="history">${backToHistory ? '返回账户历史' : '查看该账户最近 20 次检测'}</button>`;
+  const content = openDialog(at, a, '账户详情', backToHistory);
+  content.innerHTML = detail(a) + (backToHistory ? '' : '<button class="check-link" data-action="history">查看该账户最近 20 次检测</button>');
   content.onclick = ({ target }) => {
     if (target.dataset.action === 'preview') {
-      showPreview(at, a, questionsOf(a)[target.dataset.index], () => showDetail(groupID, at, a, backToHistory));
+      showPreview(at, a, questionsOf(a)[target.dataset.index], backToHistory || (() => showDetail(groupID, at, a)));
     }
-    if (target.dataset.action === 'history') return backToHistory ? backToHistory() : showHistory(groupID, a);
+    if (target.dataset.action === 'history') return showHistory(groupID, a);
   };
 }
 
@@ -395,7 +399,7 @@ async function showHistory(groupID, a) {
       const questions = questionsOf(account);
       const previews = action ? [] : questions.filter(canPreview);
       const question = action === 'preview' ? questions[index] : previews.length === 1 && previews[0];
-      if (question) showPreview(at, account, question, back, '返回账户历史');
+      if (question) showPreview(at, account, question, back);
       else showDetail(groupID, at, account, back);
     };
   } catch {
