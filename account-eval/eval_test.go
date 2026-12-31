@@ -257,7 +257,7 @@ func TestEvaluatorTimeoutKeepsPartialAnswer(t *testing.T) {
 	defer cancel()
 	a := CredentialAccount{Account: Account{Platform: "openai", Type: "apikey"}, Credentials: map[string]any{"base_url": up.URL, "api_key": "test-key"}}
 	r := (&Evaluator{allowPrivate: true}).evaluate(ctx, a, Settings{Models: map[string]string{"openai": "test"}}, Question{Prompt: "wait"})
-	if r.Status != "incomplete" || r.Answer != "partial" || r.Error != "请求超时；已保留收到的部分回答" {
+	if !r.issue.retryable || r.Status != "incomplete" || r.Answer != "partial" || r.Error != "请求超时；已保留收到的部分回答" {
 		t.Fatalf("timeout misreported or partial answer lost: %+v", r)
 	}
 }
@@ -278,7 +278,7 @@ func TestUpstreamErrorDiagnosticsDoNotExposeTransportSecrets(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := &url.Error{Op: "POST", URL: "https://user:secret-password@example.com/?key=secret-key", Err: tc.err}
-			got := upstreamErrorReason(err)
+			got := connectionFailure(err).reason
 			if !strings.Contains(got, tc.want) || strings.Contains(got, "secret") || strings.Contains(got, "example.com") {
 				t.Fatalf("unsafe or missing diagnostic: %s", got)
 			}

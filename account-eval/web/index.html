@@ -38,9 +38,11 @@
 <details id="schedule-copy"><summary>同时应用到其他分组</summary><div id="schedule-groups"></div></details>
 <fieldset id="schedule-days" class="eval-mode"><legend>执行日期</legend></fieldset>
 <div class="row"><label>开始时间<input id="schedule-start" type="time" required></label><label>结束时间<input id="schedule-end" type="time" required></label><label>间隔（分钟）<input id="schedule-interval" type="number" min="1" max="1440" required></label></div>
+<div class="row"><label>自动重试次数<select id="schedule-retry-count"><option value="0">0 · 不重试</option><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option></select></label><label>首次等待（秒）<input id="schedule-retry-delay" type="number" min="1" max="3600" required></label></div>
+<p id="schedule-retry-hint" class="hint"></p>
 <div class="schedule-plan" aria-live="polite"><strong id="schedule-estimate"></strong><div id="schedule-times"></div></div>
 <p class="hint">从开始时间起按间隔执行，结束时停止发起新请求。每轮读取最新分组成员，共享账户的相同检测只计一次。上轮未结束时跳过本轮。</p>
-<div class="launch"><button id="schedule-run" type="button">立即检测</button><span class="hint">请先保存当前分组的设置。立即检测不受执行时间限制。</span></div>
+<div class="launch"><button id="schedule-run" type="button">立即检测</button><span class="hint">使用已保存的设置，不受执行时间限制，失败后不自动重试。</span></div>
 </div>
 <div class="panel">
 <div class="heading"><h2><span class="step">2</span>检测项目与模型</h2></div>

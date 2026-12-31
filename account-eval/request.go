@@ -322,6 +322,9 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 	client, err := e.upstreamClient(ctx, req.URL.String(), a.ProxyURL)
 	if err != nil {
 		r.Error = err.Error()
+		if ctx.Err() != nil {
+			r.issue = connectionFailure(ctx.Err())
+		}
 		return r
 	}
 	if client != e.direct {
@@ -330,7 +333,8 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 	r.FailureStage = "连接或等待首字节"
 	resp, err := client.Do(req)
 	if err != nil {
-		r.Error = "上游连接失败：" + upstreamErrorReason(err)
+		r.issue = connectionFailure(err)
+		r.Error = "上游连接失败：" + r.issue.reason
 		if ctx.Err() != nil {
 			r.Error = requestContextError(ctx, s.Timeout)
 		}
@@ -342,12 +346,16 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		r.FailureStage = "上游响应"
 		r.Error = fmt.Sprintf("上游返回 HTTP %d", resp.StatusCode)
+		r.issue.reason = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests:
+			r.issue = checkFailure{reason: "HTTP 429 限流", retryable: true, notBefore: retryAfter(resp.Header.Get("Retry-After"), time.Now())}
 			r.Error += "（上游限流，请稍后重试失败项）"
 		case http.StatusBadGateway, http.StatusServiceUnavailable:
+			r.issue.retryable = true
 			r.Error += "（上游服务暂不可用，可重试失败项）"
 		case http.StatusGatewayTimeout:
+			r.issue.retryable = true
 			r.Error += "（上游网关等待超时，可重试失败项）"
 		}
 		r.DurationMS = time.Since(start).Milliseconds()
@@ -360,6 +368,7 @@ func (e *Evaluator) evaluate(ctx context.Context, a CredentialAccount, s Setting
 		r.FailureStage = "读取或解析回答"
 	}
 	if ctx.Err() != nil && r.Status != "completed" {
+		r.issue = connectionFailure(ctx.Err())
 		r.Status = "incomplete"
 		r.Error = requestContextError(ctx, s.Timeout)
 		if r.Answer != "" {

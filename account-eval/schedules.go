@@ -21,6 +21,8 @@ type Schedule struct {
 	Interval    int      `json:"interval_minutes"`
 	Settings    Settings `json:"settings"`
 	QuestionIDs []string `json:"question_ids,omitempty"`
+	RetryCount  *int     `json:"retry_count,omitempty"`
+	RetryDelay  *int     `json:"retry_delay_seconds,omitempty"`
 }
 
 var errMissingQuestion = errors.New("计划中的题目已删除，请重新选择后保存")
@@ -33,6 +35,12 @@ func (p Schedule) validate() error {
 	}
 	if p.Start >= p.End || p.Interval < 1 || p.Interval > 1440 {
 		return errors.New("开始时间须早于结束时间，间隔须为 1–1440 分钟")
+	}
+	if p.RetryCount != nil && (*p.RetryCount < 0 || *p.RetryCount > 3) {
+		return errors.New("自动重试次数须为 0–3 次")
+	}
+	if p.RetryDelay != nil && (*p.RetryDelay < 1 || *p.RetryDelay > 3600) {
+		return errors.New("首次重试间隔须为 1–3600 秒")
 	}
 	var days [8]bool
 	for _, d := range p.Weekdays {
@@ -227,17 +235,22 @@ func (s *Server) scheduleLoop(ctx context.Context) {
 }
 
 func skipAccount(a Account, now time.Time) string {
+	reason, _ := accountBlock(a, now)
+	return reason
+}
+
+func accountBlock(a Account, now time.Time) (string, *time.Time) {
 	switch {
 	case a.Unsupported != "":
-		return "协议不支持"
+		return "协议不支持", nil
 	case a.Status != "active" || !a.Schedulable:
-		return "未启用或已停调"
+		return "未启用或已停调", nil
 	case a.TempUnschedulableUntil != nil && a.TempUnschedulableUntil.After(now):
-		return "临时停调"
+		return "临时停调", nil
 	case a.RateLimitResetAt != nil && a.RateLimitResetAt.After(now):
-		return "限流中"
+		return "限流中", a.RateLimitResetAt
 	}
-	return ""
+	return "", nil
 }
 
 type checkMember struct {

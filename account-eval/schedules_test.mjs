@@ -87,6 +87,7 @@ test('defaults are off, use group models and estimate eligible unique accounts b
   assert.deepEqual([path, method, schedule.settings.models.openai], ['schedules', 'PUT', 'm-1']);
   assert.deepEqual(schedule.weekdays, [1, 2, 3, 4, 5, 6, 7]);
   assert.deepEqual(schedule.question_ids, []);
+  assert.deepEqual([schedule.retry_count, schedule.retry_delay_seconds], [1, 60]);
   assert.ok(!('pelican' in schedule));
   $('#schedule-groups').children[0].children[0].checked = true;
   $('#schedule-form').oninput({ target: $('#schedule-groups').children[0].children[0] });
@@ -115,6 +116,52 @@ test('saved question IDs and pinned model survive editing and manual check only 
   assert.deepEqual(saved.weekdays, [2]);
   assert.deepEqual(saved.question_ids, plan.question_ids);
   assert.equal(saved.settings.fingerprint.count, 3);
+  assert.deepEqual([saved.retry_count, saved.retry_delay_seconds], [1, 60]);
+});
+
+test('a saved zero disables retries and survives editing and batch saves', async () => {
+  const plan = { group_id: 7, enabled: true, weekdays: [1], start: '08:00', end: '22:00', interval_minutes: 120,
+    retry_count: 0, retry_delay_seconds: 45, question_ids: ['h'],
+    settings: { models: { openai: 'm-1' }, concurrency: 4, timeout_seconds: 1200, max_tokens: 0 } };
+  const { context, $, form, requests, save } = setup([plan]);
+  await context.loadSchedules();
+  assert.equal(Number($('#schedule-retry-count').value), 0);
+  assert.equal($('#schedule-retry-delay').disabled, true);
+  assert.match($('#schedule-retry-hint').textContent, /不自动重试/);
+  await save();
+  const extra = $('#schedule-groups').children[0].children[0];
+  extra.checked = true;
+  form.oninput({ target: extra });
+  await save();
+  assert.deepEqual(requests.map(([, , body]) => [body.group_ids, body.schedule.retry_count, body.schedule.retry_delay_seconds]),
+    [[[7], 0, 45], [[7, 8], 0, 45]]);
+});
+
+test('custom retries double the wait, validate delay and leave manual requests unchanged', async () => {
+  const plan = { group_id: 7, enabled: true, weekdays: [1], start: '08:00', end: '22:00', interval_minutes: 120,
+    retry_count: 3, retry_delay_seconds: 15, question_ids: ['h'],
+    settings: { models: { openai: 'm-1' }, concurrency: 4, timeout_seconds: 1200, max_tokens: 0 } };
+  const { context, $, form, requests, save } = setup([plan]);
+  await context.loadSchedules();
+  assert.match($('#schedule-retry-hint').textContent, /15、30、60 秒/);
+  assert.match($('#schedule-estimate').textContent, /不含重试/);
+  await $('#schedule-run').onclick();
+  assert.deepEqual(requests[0], ['schedules/7/run', 'POST', {}]);
+  const delay = $('#schedule-retry-delay');
+  assert.match(html, /id="schedule-retry-delay" type="number" min="1" max="3600" required/);
+  delay.value = '3601';
+  delay.validity.valid = false;
+  form.oninput({ target: delay });
+  await save();
+  assert.equal(requests.length, 1);
+  delay.value = '3600';
+  delay.validity.valid = true;
+  $('#schedule-retry-count').value = '2';
+  form.oninput({ target: delay });
+  assert.match($('#schedule-retry-hint').textContent, /3600、7200 秒/);
+  await save();
+  const saved = requests[1][2].schedule;
+  assert.deepEqual([saved.retry_count, saved.retry_delay_seconds], [2, 3600]);
 });
 
 test('estimate follows the expiry of a temporary limit during editing', async () => {
@@ -127,6 +174,30 @@ test('estimate follows the expiry of a temporary limit during editing', async ()
   context.Date = class extends Date { static now() { return reset; } };
   form.oninput({ target: $('#schedule-interval') });
   assert.match($('#schedule-estimate').textContent, /1 个可用账户/);
+});
+
+test('waiting retries count as pending and cannot trigger manual actions', async () => {
+  const { context, $ } = setup();
+  const run = { id: 'r', accounts: [{ id: 1, name: 'A', platform: 'openai' }], status: 'running', total: 1, done: 0,
+    suite: { questions: [{ name: '题目', format: 'text' }] }, settings: { models: { openai: 'm-1' } } };
+  const result = { id: 1, account_id: 1, question: 0, duration_ms: 800, status: 'waiting_retry' };
+  Object.assign(context.state, { detail: { run, results: [result] }, tab: 'history', detailView: 'history', selectedRuns: { history: run.id },
+    cache: new Map([[1, { status: 'running', answer: 'stale' }]]), resultLimit: 10 });
+  Object.assign(context, { syncRoundFilter() {}, fingerprintRoundText: () => '', platformTone: () => 'openai',
+    api: () => assert.fail('waiting results should not load stale responses') });
+  $('#question-filter').value = '0';
+  $('#results').dataset = {};
+  vm.runInContext(app.slice(app.indexOf('const labels ='), app.indexOf('const reasoningLabels =')) +
+    app.slice(app.indexOf('function isActiveRun('), app.indexOf('function refreshRuns(')) +
+    app.slice(app.indexOf('function updateRetryAction('), app.indexOf('const previewPolicy =')) +
+    app.slice(app.indexOf('function outputUsage('), app.indexOf('function fillCatalogFilters(')), context);
+  await context.renderDetail();
+  assert.deepEqual($('#result-counts').children.map((n) => n.children[0].textContent), ['1', '0', '0', '0']);
+  assert.match($('#retry-run').textContent, /（0）/);
+  assert.equal($('#retry-run').disabled, true);
+  assert.equal(context.state.cache.size, 0);
+  assert.match(JSON.stringify($('#results').children), /等待重试/);
+  assert.doesNotMatch(JSON.stringify($('#results').children), /stale|标记|下载/);
 });
 
 test('deleted group can only disable the saved plan and cannot run', async () => {

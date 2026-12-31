@@ -200,7 +200,7 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 		if id != 1 && id != 3 {
 			t.Fatal("ineligible", id)
 		}
-		if !s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) || s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(14*time.Hour)) {
+		if !s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour), 0) || s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(14*time.Hour), 0) {
 			t.Fatal("shared deadline")
 		}
 	}
@@ -212,7 +212,7 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 	for _, run := range runs {
-		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) {
+		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour), 0) {
 			t.Fatal("edited schedule still permits old requests")
 		}
 	}
@@ -221,7 +221,7 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 	for _, run := range runs {
-		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour)) {
+		if s.store.permitCheck(ctx, run.ID, run.Accounts[0], clock(2*time.Hour), 0) {
 			t.Fatal("disabled group still active")
 		}
 	}
@@ -273,6 +273,9 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 		len(queued[0].Questions) != 1 || queued[0].Questions[0].Status != "queued" || queued[0].Questions[0].Preview != 0 ||
 		len(queued[1].Questions) != 0 || len(queued[1].Fingerprints) != 0 {
 		t.Fatalf("queued and skipped projections: %+v", queued)
+	}
+	if prev := queued[0].Previous; prev == nil || !prev.At.Equal(at) || len(prev.Questions) != 1 || prev.Questions[0].Preview == 0 || len(prev.Fingerprints) != 1 || prev.Fingerprints[0].Verdict != "match" || queued[1].Previous != nil {
+		t.Fatalf("missing or misplaced previous check: %+v", prev)
 	}
 	w := request("GET", "/internal/checks?date=2026-01-02&group_id=1", "", nil)
 	history := request("GET", "/internal/checks?group_id=1&account_id=1", "", nil)

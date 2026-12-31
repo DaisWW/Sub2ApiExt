@@ -93,6 +93,8 @@ function fillScheduleForm(group, groups) {
   $('#schedule-start').value = saved?.start || '08:00';
   $('#schedule-end').value = saved?.end || '22:00';
   $('#schedule-interval').value = saved?.interval_minutes || 120;
+  $('#schedule-retry-count').value = saved?.retry_count ?? 1;
+  $('#schedule-retry-delay').value = saved?.retry_delay_seconds ?? 60;
   $('#schedule-fp').checked = !saved || !!settings.fingerprint;
   $('#schedule-count').value = fp.count;
   $('#schedule-rounds').value = fp.rounds;
@@ -128,6 +130,7 @@ function readScheduleForm(settings) {
   return {
     enabled: $('#schedule-enabled').checked, weekdays: checkedValues($('#schedule-days')), start: $('#schedule-start').value, end: $('#schedule-end').value,
     interval_minutes: Number($('#schedule-interval').value),
+    retry_count: Number($('#schedule-retry-count').value), retry_delay_seconds: Number($('#schedule-retry-delay').value),
     question_ids: [...$('#schedule-questions').querySelectorAll('input:checked')].map((input) => input.value),
     settings: { models: settings.models, protocols: settings.protocols, fingerprint,
       reasoning: $('#schedule-reasoning-label').hidden ? settings.reasoning : $('#schedule-reasoning').value,
@@ -143,10 +146,11 @@ function updateScheduleEstimate(plan, accounts) {
   const { count, times } = schedulePreview(plan.start, plan.end, plan.interval_minutes);
   const requests = count * total * ((f ? f.count * f.rounds : 0) + plan.question_ids.length);
   const issue = !plan.weekdays.length ? '请至少选择一天' : !count ? '开始时间须早于结束时间，间隔为 1–1440 分钟' :
+    !$('#schedule-retry-delay').validity.valid ? '首次等待时间应为 1–3600 秒的整数' :
     plan.question_ids.length > 100 ? '每个计划最多选择 100 道题' :
     !f && !plan.question_ids.length ? '请勾选指纹识别或至少一道题' : f && !$('#schedule-rounds').validity.valid ? '检测轮数应为 1–20 的整数' : '';
   $('#schedule-estimate').textContent = issue ||
-    `${plan.enabled ? '' : '启用后 · '}每个执行日 ${count} 轮 · 当前 ${total} 个可用账户 · 约 ${requests} 次请求`;
+    `${plan.enabled ? '' : '启用后 · '}每个执行日 ${count} 轮 · 当前 ${total} 个可用账户 · 约 ${requests} 次请求${plan.retry_count ? '（不含重试）' : ''}`;
   $('#schedule-times').replaceChildren(...(issue ? [] : times.map((t) => el('span', {}, t))));
   $('#schedule-save').disabled = !!issue;
 }
@@ -183,7 +187,13 @@ function editSchedule(group, groups, suites) {
     if (Number(parallel.value) > count) parallel.value = count;
     $('#schedule-strict').disabled = count !== 3;
     if (count !== 3) $('#schedule-strict').checked = false;
+    const delay = $('#schedule-retry-delay');
+    if (Number($('#schedule-retry-count').value) === 0 && !delay.validity.valid) delay.value = group.plan?.retry_delay_seconds ?? 60;
     const plan = readScheduleForm(settings);
+    delay.disabled = plan.retry_count === 0;
+    const waits = Array.from({ length: plan.retry_count }, (_, i) => plan.retry_delay_seconds * 2 ** i);
+    $('#schedule-retry-hint').textContent = delay.disabled ? '定时检测失败后不自动重试。' : delay.validity.valid ?
+      `定时检测失败后，依次等待 ${waits.join('、')} 秒再重试。` : '';
     $('#schedule-fp-options').hidden = $('#schedule-fp-options').disabled = !plan.settings.fingerprint;
     $('#schedule-question-count').textContent = `题库 · 已选 ${plan.question_ids.length} 题`;
     const invalid = plan.question_ids.some((id) => missing.has(id));

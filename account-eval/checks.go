@@ -28,27 +28,38 @@ type checkRound struct {
 	Accounts []checkAccount `json:"accounts"`
 }
 type checkAccount struct {
-	ID           int64            `json:"account_id"`
-	Name         string           `json:"name"`
+	ID       int64          `json:"account_id"`
+	Name     string         `json:"name"`
+	Previous *previousCheck `json:"previous,omitempty"`
+	checkResults
+}
+type previousCheck struct {
+	At time.Time `json:"at"`
+	checkResults
+}
+type checkResults struct {
 	Model        string           `json:"model"`
 	Skipped      string           `json:"skipped,omitempty"`
 	Fingerprints []checkResult    `json:"fingerprints,omitempty"`
 	Questions    []questionResult `json:"questions,omitempty"`
 }
+type checkProgress struct {
+	Status    string         `json:"status"`
+	Mark      string         `json:"mark,omitempty"`
+	Duration  int64          `json:"duration_ms"`
+	Attempts  []checkAttempt `json:"attempts,omitempty"`
+	NextRetry *time.Time     `json:"next_retry_at,omitempty"`
+}
 type questionResult struct {
+	checkProgress
 	Name       string `json:"name"`
 	Format     string `json:"format"`
-	Status     string `json:"status"`
-	Mark       string `json:"mark,omitempty"`
-	Duration   int64  `json:"duration_ms"`
 	Preview    int64  `json:"preview_id,omitempty"`
 	Characters int    `json:"characters,omitempty"`
 	JSONValid  *bool  `json:"json_valid,omitempty"`
 }
 type checkResult struct {
-	Status      string           `json:"status"`
-	Mark        string           `json:"mark,omitempty"`
-	Duration    int64            `json:"duration_ms"`
+	checkProgress
 	Verdict     string           `json:"verdict,omitempty"`
 	Leader      string           `json:"leader,omitempty"`
 	Probability *float64         `json:"probability,omitempty"`
@@ -105,6 +116,8 @@ func (s *Server) checks(w http.ResponseWriter, r *http.Request) {
 func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, error) {
 	args := []any{f.groupID, f.accountID}
 	var filter string
+	members := "LEFT JOIN check_members m ON m.round_id=c.id AND (?2=0 OR m.account_id=?2)"
+	reference := "0"
 	switch {
 	case f.accountID != 0:
 		filter = `c.id IN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
@@ -116,6 +129,19 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
 		filter = `c.id=(SELECT h.id FROM check_rounds h WHERE h.group_id=p.group_id
             AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=h.id)
             ORDER BY h.at DESC,h.id DESC LIMIT 1)`
+		// Only the latest view needs a reference. A group cannot start another
+		// round while its preceding one is active. Skip absent/skipped members.
+		members = `LEFT JOIN check_members current ON current.round_id=c.id
+			LEFT JOIN check_members m ON m.account_id=current.account_id AND m.round_id IN (c.id,
+				CASE WHEN EXISTS(SELECT 1 FROM check_items t JOIN results y
+					ON y.run_id=t.run_id AND y.account_id=t.account_id
+					WHERE t.round_id=c.id AND t.account_id=current.account_id
+					AND y.status IN ('queued','running','waiting_retry'))
+				THEN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
+					WHERE h.group_id=p.group_id AND h.id<>c.id AND a.account_id=current.account_id
+					AND a.skipped='' ORDER BY h.at DESC,h.id DESC LIMIT 1) END)
+			LEFT JOIN check_rounds ref ON ref.id=m.round_id AND ref.id<>c.id`
+		reference = "COALESCE(ref.at,0)"
 	}
 	rows, err := s.db.QueryContext(ctx, `WITH plans AS MATERIALIZED (
         SELECT group_id,name,json_remove(data,'$.settings','$.question_ids') AS schedule,
@@ -124,7 +150,8 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         FROM schedules p WHERE ?1=0 OR p.group_id=?1)
         SELECT p.group_id,p.name,p.schedule,p.missing,
         COALESCE(c.id,0),COALESCE(c.at,0),COALESCE(c.manual,0),COALESCE(m.account_id,0),
-        COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),
+        COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),`+reference+` AS previous_at,
+        json_extract(x.data,'$.attempts'),CASE WHEN x.status='waiting_retry' THEN json_extract(x.data,'$.retry_at_ms') ELSE 0 END,
         COALESCE(x.status,''),COALESCE(x.mark,''),COALESCE(json_extract(x.data,'$.duration_ms'),0),
         COALESCE(i.name,''),COALESCE(i.format,''),
         CASE WHEN i.format='html' AND x.status='completed' AND length(json_extract(x.data,'$.html'))>0 THEN x.id ELSE 0 END,
@@ -133,10 +160,10 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         CASE WHEN i.position=0 THEN COALESCE(json_array_length(x.data,'$.fingerprint.samples'),0) ELSE 0 END,
         CASE WHEN i.position=0 THEN COALESCE(json_remove(json_extract(x.data,'$.fingerprint'),'$.samples'),'{}') END
         FROM plans p LEFT JOIN check_rounds c ON c.group_id=p.group_id AND `+filter+`
-        LEFT JOIN check_members m ON m.round_id=c.id AND (?2=0 OR m.account_id=?2)
+        `+members+`
         LEFT JOIN check_items i ON i.round_id=m.round_id AND i.account_id=m.account_id
         LEFT JOIN results x ON x.account_id=i.account_id AND x.run_id=i.run_id
-        ORDER BY p.group_id,c.at DESC,c.id DESC,m.account_id,i.position,x.question`, args...)
+        ORDER BY p.group_id,c.at DESC,c.id DESC,m.account_id,previous_at,i.position,x.question`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -152,14 +179,15 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 	var lastRound int64
 	now := time.Now()
 	for rows.Next() {
-		var plan, fp []byte
+		var plan, fp, attempts []byte
+		var previousAt, retryAt int64
 		var groupID, id, at int64
 		var name string
 		var manual, missing bool
 		var question questionResult
 		var member checkAccount
 		var result checkResult
-		if err := rows.Scan(&groupID, &name, &plan, &missing, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped,
+		if err := rows.Scan(&groupID, &name, &plan, &missing, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped, &previousAt, &attempts, &retryAt,
 			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Preview, &question.Characters, &question.JSONValid, &result.Samples, &fp); err != nil {
 			return nil, err
 		}
@@ -192,14 +220,30 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 			round.Accounts = append(round.Accounts, member)
 			account = &round.Accounts[len(round.Accounts)-1]
 		}
+		target := &account.checkResults
+		if previousAt != 0 {
+			if account.Previous == nil {
+				account.Previous = &previousCheck{At: time.Unix(previousAt, 0).In(beijing), checkResults: member.checkResults}
+			}
+			target = &account.Previous.checkResults
+		}
+		if attempts != nil {
+			if err := json.Unmarshal(attempts, &result.Attempts); err != nil {
+				return nil, err
+			}
+		}
+		if retryAt > 0 {
+			at := time.UnixMilli(retryAt).In(beijing)
+			result.NextRetry = &at
+		}
 		if fp != nil {
 			if err := result.readFingerprint(fp); err != nil {
 				return nil, err
 			}
-			account.Fingerprints = append(account.Fingerprints, result)
+			target.Fingerprints = append(target.Fingerprints, result)
 		} else if result.Status != "" {
-			question.Status, question.Mark, question.Duration = result.Status, result.Mark, result.Duration
-			account.Questions = append(account.Questions, question)
+			question.checkProgress = result.checkProgress
+			target.Questions = append(target.Questions, question)
 		}
 	}
 	return groups, rows.Err()

@@ -328,7 +328,7 @@ func (s *Server) runDetail(w http.ResponseWriter, r *http.Request) {
 	v.Total = len(results)
 	v.Done = 0
 	for _, c := range results {
-		if c.Status != "queued" && c.Status != "running" {
+		if c.Status != "queued" && c.Status != "running" && c.Status != "waiting_retry" {
 			v.Done++
 		}
 	}

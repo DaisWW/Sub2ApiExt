@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS check_items(
   FOREIGN KEY(round_id,account_id) REFERENCES check_members(round_id,account_id) ON DELETE CASCADE,
   PRIMARY KEY(round_id,account_id,position));
 CREATE INDEX IF NOT EXISTS check_group_round ON check_rounds(group_id,id);
+CREATE INDEX IF NOT EXISTS check_group_time ON check_rounds(group_id,at,id);
 CREATE INDEX IF NOT EXISTS check_item_run ON check_items(run_id,account_id);`
 
 // Resolve all due plans against the same library snapshot, inside the write
@@ -110,10 +111,18 @@ func (s *Store) saveSchedules(ctx context.Context, p Schedule, targets map[int64
 		}
 		// Only the last round can still be in flight. Retire this group's
 		// permission, leaving shared batches available to unchanged plans.
-		if _, err = tx.ExecContext(ctx, `UPDATE check_rounds SET deadline=0
+		retired, err := tx.ExecContext(ctx, `UPDATE check_rounds SET deadline=0
             WHERE id=(SELECT MAX(id) FROM check_rounds WHERE group_id=?1) AND manual=0
-            AND EXISTS (SELECT 1 FROM schedules WHERE group_id=?1 AND data<>?2)`, id, string(data)); err != nil {
+            AND EXISTS (SELECT 1 FROM schedules WHERE group_id=?1 AND data<>?2)`, id, string(data))
+		if err != nil {
 			return err
+		}
+		if n, err := retired.RowsAffected(); err != nil {
+			return err
+		} else if n > 0 {
+			if err := stopRetiredRetries(ctx, tx, id); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO schedules(group_id,name,data) VALUES(?,?,?)
             ON CONFLICT(group_id) DO UPDATE SET name=excluded.name,data=excluded.data`, id, *name, string(data))
@@ -122,6 +131,29 @@ func (s *Store) saveSchedules(ctx context.Context, p Schedule, targets map[int64
 		}
 	}
 	return tx.Commit()
+}
+
+// Release a waiting batch immediately when the last authorizing plan changes.
+// A running batch finishes under the engine's cancellation/commit guard.
+func stopRetiredRetries(ctx context.Context, tx *sql.Tx, group int64) error {
+	const affected = `SELECT run_id FROM check_items WHERE round_id=(SELECT MAX(id) FROM check_rounds WHERE group_id=?)`
+	res, err := tx.ExecContext(ctx, `UPDATE results AS x SET status='interrupted'
+		WHERE status='waiting_retry' AND run_id IN (`+affected+`)
+		AND NOT EXISTS (SELECT 1 FROM check_items i JOIN check_rounds c ON c.id=i.round_id
+			JOIN schedules p ON p.group_id=c.group_id
+			WHERE i.run_id=x.run_id AND i.account_id=x.account_id
+			AND c.deadline*1000>json_extract(x.data,'$.retry_at_ms')
+			AND COALESCE(json_extract(p.data,'$.retry_count'),1)>=json_array_length(x.data,'$.attempts'))`, group)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE runs SET status='completed_with_errors'
+		WHERE status='queued' AND id IN (`+affected+`)
+		AND NOT EXISTS(SELECT 1 FROM results x WHERE x.run_id=runs.id AND x.status IN ('queued','waiting_retry'))`, group)
+	return err
 }
 
 // Recheck the snapshot after the PostgreSQL lookup. Concurrent edits
@@ -212,10 +244,11 @@ func (s *Store) enqueueChecks(ctx context.Context, slots []*checkSlot, now time.
 
 // Check again for every sample after waiting for a worker slot. Requests already
 // in flight keep their original timeout. Explicit admin runs ignore the window.
-func (s *Store) permitCheck(ctx context.Context, run string, a Account, now func() time.Time) bool {
+func (s *Store) permitCheck(ctx context.Context, run string, a Account, now func() time.Time, retry int) bool {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.group_id,c.manual,c.at,c.deadline
         FROM check_items m JOIN check_rounds c ON c.id=m.round_id
-        WHERE m.run_id=? AND m.account_id=?`, run, a.ID)
+        JOIN schedules p ON p.group_id=c.group_id
+        WHERE m.run_id=? AND m.account_id=? AND COALESCE(json_extract(p.data,'$.retry_count'),1)>=?`, run, a.ID, retry)
 	if err != nil {
 		return false
 	}

@@ -105,6 +105,9 @@ func (r *Run) prepareQueue() []Result {
 }
 
 type Result struct {
+	issue        checkFailure
+	Attempts     []checkAttempt `json:"attempts,omitempty"`
+	RetryAtMS    int64          `json:"retry_at_ms,omitempty"`
 	capped       bool
 	cacheTokens  int64
 	FailureStage string             `json:"failure_stage,omitempty"`

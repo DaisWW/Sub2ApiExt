@@ -191,11 +191,25 @@ func (e *accountWorker) saveFingerprintProgress(cell Result) error {
 	return err
 }
 
-func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
+type fingerprintScorer interface {
+	BuiltAt() string
+	Analyze([]lmfpd.Output, bool) (*lmfpd.Analysis, error)
+}
+
+func (e *accountWorker) fingerprintRound(ctx context.Context, d fingerprintScorer, cell Result, s Settings, challenges []FingerprintChallenge) (Result, error) {
 	f := s.Fingerprint
 	start := time.Now()
 	report := &FingerprintResult{SDK: fingerprintSDK, Build: d.BuiltAt(), Samples: make([]FingerprintSample, len(challenges))}
 	previous := cell.Fingerprint
+	if len(cell.Attempts) > 0 {
+		cell = Result{ID: cell.ID, RunID: cell.RunID, AccountID: cell.AccountID, Question: cell.Question, Attempts: cell.Attempts}
+		var err error
+		previous, err = reusableSamples(previous, challenges)
+		if err != nil || previous == nil {
+			cell.Status, cell.Error = "failed", "无法准备指纹补测"
+			return cell, nil
+		}
+	}
 	cell.Fingerprint = report
 	cell.Status = "running"
 	// Reused samples incur no new usage. Every new sample must report its own.
@@ -254,17 +268,27 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	}
 	var saveErr error
 	requestFailed := false
+	deferred := 0
+	needed := len(challenges) - report.Collected
 	for sample := range outcomes {
 		i, r := sample.index, sample.result
 		if saveErr != nil {
 			continue
 		}
-		cell.recordFingerprintSample(i, r)
 		if r.Status == "completed" {
 			outputs[i].Text = r.Answer
 		} else {
+			// One permanent failure rules out automatically repairing this round.
+			if !requestFailed || cell.issue.retryable && (!r.issue.retryable || r.issue.notBefore.After(cell.issue.notBefore)) {
+				cell.issue = r.issue
+			}
 			requestFailed = true
+			if r.Status == "waiting_retry" {
+				deferred++
+				continue
+			}
 		}
+		cell.recordFingerprintSample(i, r)
 		cell.DurationMS = time.Since(start).Milliseconds()
 		saveErr = e.saveFingerprintProgress(cell)
 		if saveErr != nil {
@@ -282,8 +306,13 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	if ctx.Err() != nil {
 		return cell, nil
 	}
+	if deferred == needed && deferred > 0 {
+		cell.Status = "waiting_retry"
+		return cell, nil
+	}
 	for _, sample := range report.Samples {
 		if sample.Model != "" && sample.Model != cell.Model {
+			cell.issue = checkFailure{reason: "请求型号发生变化"}
 			cell.Status, cell.FailureStage, cell.Error = "incomplete", "指纹评分", "本轮请求型号发生变化，请整轮重测"
 			cell.DurationMS = time.Since(start).Milliseconds()
 			return cell, nil
@@ -305,6 +334,9 @@ func (e *accountWorker) fingerprintRound(ctx context.Context, d *lmfpd.Detector,
 	case analysis.Decision == "unscorable" || analysis.UsedOutputs < len(challenges):
 		cell.FailureStage = "指纹评分"
 		cell.Status, cell.Error = "incomplete", "有效数字样本不足，可查看原始回答"
+	}
+	if !requestFailed && cell.Status == "incomplete" {
+		cell.issue = checkFailure{reason: "指纹样本无效", retryable: true}
 	}
 	if cell.Status == "completed" {
 		report.classify(cell.Model)

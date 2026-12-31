@@ -194,6 +194,8 @@ small, .muted, .hint { color: var(--muted); }
 #schedule-groups label { margin: 0; overflow-wrap: anywhere; }
 #schedule-groups input { flex: none; }
 .schedule-plan { padding: 14px; border-radius: 8px; background: var(--mint-quiet); color: var(--mint); font-size: 13px; }
+#schedule-retry-hint { margin: -6px 0 14px; }
+#schedule-retry-delay:disabled { opacity: .5; }
 #schedule-times { display: flex; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
 #schedule-times:not(:empty) { margin-top: 10px; }
 #schedule-times span { padding: 3px 7px; border-radius: 5px; background: var(--bg); color: var(--soft); font-size: 12px; }

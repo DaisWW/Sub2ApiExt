@@ -39,7 +39,8 @@ func readAnswer(body io.Reader, stream bool, protocol string, r *Result, numberL
 			return
 		}
 		if err != nil {
-			r.Error = "响应读取失败：" + upstreamErrorReason(err)
+			r.issue = connectionFailure(err)
+			r.Error = "响应读取失败：" + r.issue.reason
 			return
 		}
 		var v map[string]any
@@ -161,9 +162,11 @@ func readAnswer(body io.Reader, stream bool, protocol string, r *Result, numberL
 			r.Error = "响应超过 16MB"
 		} else if !terminal && scanner.Err() != nil {
 			r.Status = "incomplete"
-			r.Error = "流读取失败：" + upstreamErrorReason(scanner.Err())
+			r.issue = connectionFailure(scanner.Err())
+			r.Error = "流读取失败：" + r.issue.reason
 		} else if !terminal {
 			r.Status = "incomplete"
+			r.issue = connectionFailure(io.ErrUnexpectedEOF)
 			r.Error = "连接在完成事件之前断开"
 		}
 		r.Answer = answer.String()
@@ -178,28 +181,30 @@ func readAnswer(body io.Reader, stream bool, protocol string, r *Result, numberL
 }
 
 // Return fixed diagnostics only: raw transport errors can contain credential-bearing URLs.
-func upstreamErrorReason(err error) string {
+func connectionFailure(err error) checkFailure {
 	var networkError net.Error
 	switch {
 	case errors.Is(err, context.Canceled):
-		return "请求已取消"
+		return checkFailure{reason: "请求已取消"}
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &networkError) && networkError.Timeout():
-		return "网络超时"
+		return checkFailure{reason: "网络超时", retryable: true}
 	case errors.Is(err, io.ErrUnexpectedEOF):
-		return "上游提前断流（unexpected EOF）"
+		return checkFailure{reason: "上游提前断流（unexpected EOF）", retryable: true}
+	case errors.Is(err, io.EOF), errors.Is(err, syscall.EPIPE):
+		return checkFailure{reason: "连接提前断开", retryable: true}
 	case errors.Is(err, syscall.ECONNRESET):
-		return "连接被重置（connection reset）"
+		return checkFailure{reason: "连接被重置（connection reset）", retryable: true}
 	case errors.Is(err, syscall.ECONNREFUSED):
-		return "连接被拒绝（connection refused）"
+		return checkFailure{reason: "连接被拒绝（connection refused）", retryable: true}
 	}
 	if strings.Contains(err.Error(), "stream error:") {
 		for _, code := range []string{"INTERNAL_ERROR", "PROTOCOL_ERROR", "CANCEL"} {
 			if strings.Contains(err.Error(), code) {
-				return "HTTP/2 流中断（" + code + "）"
+				return checkFailure{reason: "HTTP/2 流中断（" + code + "）", retryable: true}
 			}
 		}
 	}
-	return "连接或响应异常"
+	return checkFailure{reason: "连接或响应异常"}
 }
 
 func readJSON(v map[string]any, protocol string, r *Result) {

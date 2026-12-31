@@ -27,7 +27,10 @@ func openStore(ctx context.Context, path string) (*Store, error) {
 	CREATE TABLE IF NOT EXISTS run_operations(key TEXT PRIMARY KEY,digest TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE);
 	CREATE INDEX IF NOT EXISTS result_run ON results(run_id);
 	`+scheduleSchema+`
+	CREATE INDEX IF NOT EXISTS pending_retry ON results(json_extract(data,'$.retry_at_ms')) WHERE status='waiting_retry';
+	UPDATE results SET status='cancelled' WHERE status='waiting_retry' AND run_id IN (SELECT id FROM runs WHERE status='cancelling');
 	UPDATE results SET status='interrupted' WHERE status IN ('queued','running') AND run_id IN (SELECT id FROM runs WHERE status IN ('running','cancelling'));
+	UPDATE runs SET status='queued' WHERE status='running' AND id IN (SELECT run_id FROM results WHERE status='waiting_retry');
 	UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');`)
 	if err == nil {
 		err = migrateQuestions(ctx, db)
@@ -179,7 +182,7 @@ func (s *Store) listRuns(ctx context.Context, activeOnly bool) ([]Run, error) {
 	if activeOnly {
 		filter = " WHERE r.status IN ('queued','running','cancelling')"
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id`+filter+` GROUP BY r.id ORDER BY r.seq DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT json_remove(r.data,'$.fingerprint_challenges'),r.status,COUNT(x.id),COALESCE(SUM(x.status NOT IN ('queued','running','waiting_retry')),0) FROM runs r LEFT JOIN results x ON x.run_id=r.id`+filter+` GROUP BY r.id ORDER BY r.seq DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -315,17 +318,34 @@ func (s *Store) result(ctx context.Context, id int64) (Result, error) {
 }
 
 func (s *Store) finish(ctx context.Context, r Result) error {
+	exec := s.db.ExecContext
+	var tx *sql.Tx
+	if r.issue.retryable && len(r.Attempts) > 0 && r.Status != "running" {
+		var err error
+		tx, err = s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := r.scheduleRetry(ctx, tx); err != nil {
+			return err
+		}
+		exec = tx.ExecContext
+	}
 	b, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE results SET status=?,data=? WHERE id=? AND status='running'`, r.Status, string(b), r.ID)
+	res, err := exec(ctx, `UPDATE results SET status=?,data=? WHERE id=? AND status='running'`, r.Status, string(b), r.ID)
 	if err != nil {
 		return err
 	}
 	n, err := res.RowsAffected()
 	if err == nil && n != 1 {
 		return fmt.Errorf("结果状态已变化")
+	}
+	if err == nil && tx != nil {
+		return tx.Commit()
 	}
 	return err
 }

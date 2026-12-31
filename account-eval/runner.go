@@ -56,10 +56,9 @@ func (e *Engine) loop(ctx context.Context) error {
 			break
 		}
 		if id == "" {
-			// Both submission paths notify after commit. A single wake drains all free slots.
-			select {
-			case <-ctx.Done():
-			case <-e.wake:
+			if err := e.waitForWork(ctx); err != nil && ctx.Err() == nil {
+				e.fail(err)
+				break
 			}
 			continue
 		}
@@ -69,16 +68,14 @@ func (e *Engine) loop(ctx context.Context) error {
 			if err := e.runBatch(batchCtx, id); err != nil {
 				e.fail(err)
 			}
-			e.mu.Lock()
-			e.active[id]()
-			delete(e.active, id)
-			e.mu.Unlock()
 			e.notify()
 		}()
 	}
 	wg.Wait()
 	return e.failure
 }
+
+const readyResult = "(status='queued' OR status='waiting_retry' AND json_extract(data,'$.retry_at_ms') <= unixepoch('subsec')*1000)"
 
 func (e *Engine) claimBatch(ctx context.Context) (string, context.Context, error) {
 	e.mu.Lock()
@@ -88,7 +85,9 @@ func (e *Engine) claimBatch(ctx context.Context) (string, context.Context, error
 	}
 	var id string
 	err := e.store.db.QueryRowContext(ctx, `UPDATE runs SET status='running'
-		WHERE seq=(SELECT seq FROM runs WHERE status='queued' ORDER BY json_extract(data,'$.scheduled') IS TRUE,seq LIMIT 1) RETURNING id`).Scan(&id)
+		WHERE seq=(SELECT seq FROM runs WHERE status='queued'
+		AND EXISTS(SELECT 1 FROM results WHERE run_id=runs.id AND `+readyResult+`)
+		ORDER BY json_extract(data,'$.scheduled') IS TRUE,seq LIMIT 1) RETURNING id`).Scan(&id)
 	if err == sql.ErrNoRows {
 		return "", nil, nil
 	}
@@ -125,7 +124,7 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 	} else if n == 0 {
 		return fmt.Errorf("任务已结束")
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE results SET status='cancelled' WHERE run_id=? AND status='queued'`, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE results SET status='cancelled' WHERE run_id=? AND status IN ('queued','waiting_retry')`, id); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -140,6 +139,7 @@ func (e *Engine) cancelRun(ctx context.Context, id string) error {
 type accountWorker struct {
 	*Engine
 	scheduledRun string
+	retry        int
 	upstream     Evaluator
 }
 
@@ -151,11 +151,15 @@ func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q 
 		return Result{Status: "failed", FailureStage: "读取账户", Error: "无法读取账户凭据"}
 	}
 	if e.scheduledRun != "" {
-		if reason := skipAccount(a.Account, time.Now()); reason != "" {
-			return Result{Status: "interrupted", FailureStage: "定时检测", Error: reason}
-		}
-		if !e.store.permitCheck(requestCtx, e.scheduledRun, a.Account, time.Now) {
+		if !e.store.permitCheck(requestCtx, e.scheduledRun, a.Account, time.Now, e.retry) {
 			return Result{Status: "interrupted", FailureStage: "定时检测", Error: "检测时段已结束、分组已变更或无法确认计划"}
+		}
+		now := time.Now()
+		if reason, reset := accountBlock(a.Account, now); reason != "" {
+			if e.retry > 0 && reset != nil {
+				return Result{Status: "waiting_retry", issue: checkFailure{reason: reason, retryable: true, notBefore: *reset}}
+			}
+			return Result{Status: "interrupted", FailureStage: "定时检测", Error: reason}
 		}
 	}
 	if e.evaluate != nil {
@@ -165,13 +169,28 @@ func (e *accountWorker) ask(ctx context.Context, accountID int64, s Settings, q 
 }
 
 func (e *Engine) runBatch(ctx context.Context, id string) error {
+	err := e.workBatch(ctx, id)
+	// Do not let the engine reclaim a delayed batch until its old context is released.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cancel := e.active[id]; cancel != nil {
+		defer cancel()
+		delete(e.active, id)
+	}
+	if err != nil {
+		return err
+	}
+	return e.finishBatch(ctx, id)
+}
+
+func (e *Engine) workBatch(ctx context.Context, id string) error {
 	initCtx, initCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	r, err := e.store.run(initCtx, id)
 	if err != nil {
 		initCancel()
 		return err
 	}
-	cells, err := e.store.results(initCtx, id, r.Settings.Fingerprint != nil && r.ParentID != "")
+	cells, err := e.store.readResults(initCtx, id, "json_remove(data,'$.answer','$.html','$.fingerprint.analysis')", " AND "+readyResult)
 	initCancel()
 	if err != nil {
 		return err
@@ -183,9 +202,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 		detector, prepareErr = e.fingerprints.prepare(ctx)
 	}
 	for _, c := range cells {
-		if c.Status == "queued" {
-			byAccount[c.AccountID] = append(byAccount[c.AccountID], c)
-		}
+		byAccount[c.AccountID] = append(byAccount[c.AccountID], c)
 	}
 	work := make(chan []Result, len(r.Accounts))
 	for _, a := range r.Accounts {
@@ -225,7 +242,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					if workerCtx.Err() != nil {
 						return
 					}
-					res, err := e.store.db.ExecContext(workerCtx, `UPDATE results SET status='running' WHERE id=? AND status='queued'`, cell.ID)
+					res, err := e.store.db.ExecContext(workerCtx, `UPDATE results SET status='running' WHERE id=? AND status=?`, cell.ID, cell.Status)
 					if err != nil {
 						if workerCtx.Err() == nil {
 							failed(err)
@@ -240,6 +257,7 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					if n != 1 {
 						continue
 					}
+					worker.retry = len(cell.Attempts)
 					var out Result
 					switch {
 					case prepareErr != nil:
@@ -260,6 +278,9 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 					if workerCtx.Err() != nil {
 						out.Status = "interrupted"
 						out.Error = "服务停止或任务被取消"
+					}
+					if r.Scheduled {
+						out.recordAttempt(cell, r.Suite.Questions[cell.Question].Format, time.Now())
 					}
 					persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 					err = e.store.finish(persistCtx, out)
@@ -286,7 +307,11 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 	case err := <-failures:
 		return err
 	default:
+		return nil
 	}
+}
+
+func (e *Engine) finishBatch(ctx context.Context, id string) error {
 	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer persistCancel()
 	// The single SQLite connection serializes this transaction with cancelRun's guarded update.
@@ -301,16 +326,24 @@ func (e *Engine) runBatch(ctx context.Context, id string) error {
 	}
 	if status == "cancelling" {
 		status = "cancelled"
-		_, err = tx.ExecContext(persistCtx, `UPDATE results SET status='cancelled' WHERE run_id=? AND status IN ('queued','interrupted')`, id)
-	} else if ctx.Err() != nil {
-		status = "interrupted"
-		_, err = tx.ExecContext(persistCtx, `UPDATE results SET status='interrupted' WHERE run_id=? AND status='queued'`, id)
+		_, err = tx.ExecContext(persistCtx, `UPDATE results SET status='cancelled' WHERE run_id=? AND status IN ('queued','interrupted','waiting_retry')`, id)
 	} else {
-		var count int
-		err = tx.QueryRowContext(persistCtx, `SELECT COUNT(*) FROM results WHERE run_id=? AND status<>'completed'`, id).Scan(&count)
-		status = "completed"
-		if count > 0 {
+		if ctx.Err() != nil {
+			if _, err = tx.ExecContext(persistCtx, `UPDATE results SET status='interrupted' WHERE run_id=? AND status='queued'`, id); err != nil {
+				return err
+			}
+		}
+		var failed, waiting int
+		err = tx.QueryRowContext(persistCtx, `SELECT COUNT(*) FILTER(WHERE status<>'completed'),COUNT(*) FILTER(WHERE status='waiting_retry') FROM results WHERE run_id=?`, id).Scan(&failed, &waiting)
+		switch {
+		case waiting > 0:
+			status = "queued"
+		case ctx.Err() != nil:
+			status = "interrupted"
+		case failed > 0:
 			status = "completed_with_errors"
+		default:
+			status = "completed"
 		}
 	}
 	if err != nil {

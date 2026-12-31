@@ -1,6 +1,6 @@
 'use strict';
 const state = { suites: [], accounts: [], groups: [], selected: new Set(), suite: null, testSuiteID: '', runs: [], markedRuns: new Set(), deletingRuns: false, selectedRuns: { compose: localStorage.getItem('account_eval_current_run') || '', history: '' }, detail: null, detailView: '', cache: new Map(), resultLimit: 24, icon: '', busy: false, retrying: false, refreshing: null, tab: 'compose' };
-const labels = { queued: '排队中', running: '执行中', cancelling: '正在取消', cancelled: '已取消', interrupted: '已中断', completed: '完成', completed_with_errors: '部分失败', failed: '失败', incomplete: '未完整输出', pass: '通过', fail: '不通过', review: '待复核' };
+const labels = { queued: '排队中', waiting_retry: '等待重试', running: '执行中', cancelling: '正在取消', cancelled: '已取消', interrupted: '已中断', completed: '完成', completed_with_errors: '部分失败', failed: '失败', incomplete: '未完整输出', pass: '通过', fail: '不通过', review: '待复核' };
 const reasoningLabels = { none: '不推理', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '更高', max: '最高' };
 const platformLabels = { openai: 'OpenAI', anthropic: 'Anthropic', claude: 'Claude', gemini: 'Gemini', antigravity: 'Antigravity', grok: 'Grok', kimi: 'Kimi', zhipu: 'Zhipu GLM', deepseek: 'DeepSeek', minimax: 'MiniMax', opencode_go: 'OpenCode', openai_compatible: 'OpenAI Compatible', xai: 'XAI' };
 const typeLabels = { oauth: 'OAuth', 'setup-token': 'Setup Token', apikey: 'API Key', bedrock: 'AWS Bedrock' };
@@ -297,7 +297,7 @@ async function selectRun(id, view = state.tab) {
 async function refreshDetail() { const view = state.tab, id = state.detail.run.id; const detail = await api(`runs/${id}`); if (state.tab !== view || state.detailView !== view || state.detail?.run.id !== id || state.selectedRuns[view] !== id) return; state.detail = detail; await renderDetail(); }
 function updateRetryAction() {
   if (!state.detail) return;
-  const active = isActiveRun(state.detail.run), failed = state.detail.results.filter((r) => !['queued', 'running', 'completed'].includes(r.status)).length, button = $('#retry-run');
+  const active = isActiveRun(state.detail.run), failed = state.detail.results.filter((r) => !['queued', 'waiting_retry', 'running', 'completed'].includes(r.status)).length, button = $('#retry-run');
   button.disabled = state.retrying || active || !failed;
   const round = $('#retry-round');
   round.hidden = !state.detail.run.settings.fingerprint;
@@ -314,7 +314,11 @@ async function renderDetail() {
   $('#run-snapshot').textContent = JSON.stringify({ questions: run.fingerprint_challenges || run.suite.questions, settings: run.settings, accounts: run.accounts }, null, 2);
   const active = isActiveRun(run); $('#cancel-run').hidden = !active; $('#cancel-run').disabled = run.status === 'cancelling'; $('#delete-run').hidden = state.tab !== 'history' || active; updateRetryAction();
   $('#detail-progress').max = run.total || 1; $('#detail-progress').value = run.done; $('#detail-progress-text').textContent = `${run.done} / ${run.total} 完成`;
-  const counts = { queued: 0, running: 0, completed: 0, failed: 0 }; for (const r of state.detail.results) counts[r.status in counts ? r.status : 'failed']++;
+  const counts = { queued: 0, running: 0, completed: 0, failed: 0 };
+  for (const r of state.detail.results) {
+    const status = r.status === 'waiting_retry' ? 'queued' : r.status;
+    counts[status in counts ? status : 'failed']++;
+  }
   $('#result-counts').replaceChildren(); for (const [status, label] of [['queued', '等待'], ['running', '执行中'], ['completed', '完成'], ['failed', '失败 / 中断']]) { const count = el('div', { class: `count ${status}` }); count.append(el('strong', {}, String(counts[status])), el('span', {}, label)); $('#result-counts').append(count); }
   await renderResults();
 }
@@ -420,6 +424,7 @@ async function renderResults() {
   const all = detail.results.filter((r) => r.question === q && (!filter || (['pass', 'fail', 'review'].includes(filter) ? r.mark === filter : filter === 'failed' ? ['failed', 'incomplete', 'interrupted', 'cancelled'].includes(r.status) : r.status === filter)));
   const visible = all.slice(0, state.resultLimit);
   await Promise.all(visible.map(async (r) => {
+    if (r.status === 'waiting_retry') { state.cache.delete(r.id); return; }
     const ready = r.status !== 'queued' && (r.status !== 'running' || r.fingerprint?.leader);
     if (ready && state.cache.get(r.id)?.status !== r.status) state.cache.set(r.id, await api(`results/${r.id}`));
   }));
@@ -433,6 +438,11 @@ async function renderResults() {
     if (['openai', 'openai_compatible'].includes(account?.platform)) { const reasoning = detail.run.settings.reasoning; config.append(el('span', { class: 'reasoning-badge' }, `推理：${reasoning ? `${reasoning}${reasoningLabels[reasoning] ? `（${reasoningLabels[reasoning]}）` : ''}` : '模型默认'}`)); }
     const card = el('article', { class: 'result-card', 'data-platform': platformTone(account?.platform), 'data-status': result.status }), head = el('div', { class: 'card-head' }), title = el('h3', {}, account?.name || String(result.account_id)); title.append(el('small', { class: 'account-id' }, `#${result.account_id}`)); const row = el('div', { class: 'card-title' }); row.append(title, el('span', { class: `badge ${result.status}` }, labels[result.status] || result.status)); head.append(row, config); const metrics = el('div', { class: 'result-metrics' }); metrics.append(el('span', {}, `${(result.duration_ms / 1000).toFixed(1)}s`), el('span', {}, outputUsage(result))); head.append(metrics); card.append(head);
     if (result.error) card.append(el('div', { class: 'error-text' }, [result.failure_stage, result.error].filter(Boolean).join(' · ')));
+    if (result.status === 'waiting_retry') {
+      card.append(el('div', { class: 'result-waiting' }, '等待定时检测自动重试…'));
+      container.append(card);
+      continue;
+    }
     const content = el('div'); let preview = !!result.html;
     const showContent = () => { content.replaceChildren(); if (preview && result.html) { showPreview(content, `${account?.name || result.account_id} 的 HTML 结果`, result.html); } else if (['queued', 'running'].includes(result.status)) { content.append(el('div', { class: `result-waiting ${result.status}` }, result.status === 'running' ? '正在请求上游，回答完成后显示在这里…' : detail.run.status === 'queued' ? '等待空闲批次名额…' : '等待空闲并发，或该账户的上一题完成…')); } else { let answer = result.answer || '没有文本输出'; if (question.format === 'json') { try { answer = JSON.stringify(JSON.parse(answer), null, 2); } catch {} } content.append(el('pre', {}, answer)); } }; if (detail.run.settings.fingerprint) renderFingerprint(content, result, detail.run.fingerprint_challenges?.[q] || []); card.append(content);
     const actions = el('div', { class: 'card-actions' });
