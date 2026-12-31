@@ -12,7 +12,7 @@ const confidence = (value) => value == null ? '—' : formatPct(value * 100);
 const statuses = { queued: '排队中', running: '执行中', completed: '已完成', failed: '请求失败', incomplete: '未完成', interrupted: '已中断', cancelled: '已取消', skipped: '已跳过' };
 const verdicts = { match: '匹配', mismatch: '型号不同', unknown: '库内未收录', low: '低置信度', abnormal: '样本异常' };
 const marks = { pass: '人工通过', fail: '人工未通过', review: '人工待复核' };
-const resultHeaders = '<th>指纹识别</th><th>库内置信度</th><th>题库检测</th><th>累计耗时</th><th>操作</th>';
+const resultHeaders = '<th>请求模型</th><th>指纹识别</th><th>库内置信度</th><th>题库检测</th><th>累计耗时</th><th>操作</th>';
 
 function resultState(result, valid) {
   if (result.status === 'queued' || result.status === 'running' || result.status === 'waiting_retry') return 'active';
@@ -92,22 +92,30 @@ function attemptsDetail(item) {
 
 function reference({ previous }) {
   if (!previous) return '';
-  const fingerprint = previous.skipped || (previous.fingerprints || []).map((f) => fingerprintLabel(f)).join('、');
+  const fingerprint = previous.skipped || (previous.fingerprints || []).map(fingerprintLabel).join('、');
   const questions = questionsOf(previous).map((q) => `${q.name} · ${statusLabel(q)}`).join('、');
   const label = [previous.model, fingerprint, questions].filter(Boolean).join(' · ');
   return `<small class="check-previous">上轮参考 · ${time(previous.at)} · ${esc(label || '暂无结果')}</small>`;
 }
 
-function fingerprintLabel(fp, displayedModel) {
+function fingerprintLabel(fp) {
   if (fp.status !== 'completed') return statusLabel(fp);
-  return [retryLabel(fp), verdicts[fp.verdict] || '仅排名', fp.leader === displayedModel ? '' : fp.leader].filter(Boolean).join(' · ');
+  return [retryLabel(fp), verdicts[fp.verdict] || '仅排名', fp.leader].filter(Boolean).join(' · ');
+}
+
+function canPreview(q) {
+  return q.status === 'completed' && q.format === 'html' && q.preview_id;
+}
+
+function previewLink(index, label = '查看预览') {
+  return `<button class="check-link" data-action="preview" data-index="${index}">${esc(label)}</button>`;
 }
 
 function questionResult(q, index) {
   let label;
   if (q.status === 'completed') {
     if (q.format === 'html') {
-      label = q.preview_id ? `<button class="check-link" data-action="preview" data-index="${index}">查看预览</button>` : '无预览';
+      label = q.preview_id ? previewLink(index) : '无预览';
     } else {
       label = q.characters ? `${esc(q.characters)} 字符` : '无正文 · 0 字符';
       if (q.format === 'json') label += q.json_valid ? ' · JSON 可解析' : ' · JSON 无法解析';
@@ -118,30 +126,31 @@ function questionResult(q, index) {
   return label + (q.mark ? `<small>${esc(marks[q.mark])}</small>` : '');
 }
 
-function questionSummary({ questions, completed, questionsState }, historyHeader) {
+function questionSummary({ questions, completed }, history) {
   if (!questions.length) return '—';
-  if (questions.length > 1) return `已完成 ${completed}/${questions.length} 题${retryNotes(questions)}`;
-  const [q] = questions;
-  if (!historyHeader) return `${esc(q.name)}<br>${questionResult(q, 0)}`;
-  const label = questionsState === 'review' ? '待复核' : esc(statusLabel(q));
-  return historyHeader.title ? label : `${label}<small>${esc(q.name)}</small>`;
+  if (questions.length === 1) return `${esc(questions[0].name)}<br>${questionResult(questions[0], 0)}`;
+  const summary = `已完成 ${completed}/${questions.length} 题${retryNotes(questions)}`;
+  if (!history) return summary;
+  const links = questions.map((q, i) => canPreview(q) ? previewLink(i, q.name) : '').join('');
+  return links ? `${summary}<br>${links}` : summary;
 }
 
-function resultCells(a, summary, historyHeader) {
-  if (a.skipped) return `<td colspan="4" class="muted">已跳过 · ${esc(a.skipped)}</td>`;
+function resultCells(a, summary, history = false) {
+  const model = `<td>${esc(a.model || '—')}</td>`;
+  if (a.skipped) return model + `<td colspan="4" class="muted">已跳过 · ${esc(a.skipped)}</td>`;
   const { fpState, questionsState, matches, elapsed } = summary;
   const fps = a.fingerprints || [];
   const fingerprint = fps.length > 1 ? `${matches}/${fps.length} 轮匹配${retryNotes(fps)}`
-    : fps.length ? esc(fingerprintLabel(fps[0], historyHeader && a.model)) : '—';
-  return `<td data-label="指纹" class="check-${fpState || 'skipped'}">${fingerprint}</td>
+    : fps.length ? esc(fingerprintLabel(fps[0])) : '—';
+  return `${model}<td data-label="指纹" class="check-${fpState || 'skipped'}">${fingerprint}</td>
     <td data-label="置信度">${fps.length > 1 ? '分轮查看' : confidence(fps[0]?.probability)}</td>
-    <td data-label="题目" class="check-${questionsState || 'skipped'}">${questionSummary(summary, historyHeader)}</td>
+    <td data-label="题目" class="check-${questionsState || 'skipped'}">${questionSummary(summary, history)}</td>
     <td data-label="耗时">${elapsed ? formatMs(elapsed) : '—'}</td>`;
 }
 
 function accountRow(a, summary) {
   return `<tr data-account="${esc(a.account_id)}">
-    <td><strong>${esc(a.name)}</strong><small>#${esc(a.account_id)}</small>${reference(a)}</td><td>${esc(a.model || '—')}</td>
+    <td><strong>${esc(a.name)}</strong><small>#${esc(a.account_id)}</small>${reference(a)}</td>
     ${resultCells(a, summary)}
     <td><button class="check-link" data-action="detail">详情</button> <button class="check-link" data-action="history">历史</button></td>
   </tr>`;
@@ -205,7 +214,7 @@ function renderGroup(g, round, open, model, status) {
       ${g.rounds?.length > 1 ? `<label>检测批次 <select>${rounds}</select></label>` : ''}
     </div>
     ${rows.length ? `<div class="check-table"><table>
-      <thead><tr><th>账户</th><th>请求模型</th>${resultHeaders}</tr></thead>
+      <thead><tr><th>账户</th>${resultHeaders}</tr></thead>
       <tbody>${rows.join('')}</tbody></table></div>`
     : `<p class="check-note">${all.length ? '没有符合筛选条件的账户' : round ? '本轮没有可检测的账户' : '当前没有检测记录'}</p>`}
   </details>`;
@@ -246,8 +255,9 @@ export class ChecksPanel {
       const round = this.#round(group);
       const account = round.accounts.find((a) => String(a.account_id) === target.closest('tr').dataset.account);
       if (target.dataset.action === 'history') return showHistory(group.group_id, account);
-      if (target.dataset.action === 'preview') showPreview(group.group_id, round.at, account, target.dataset.index);
-      else showDetail(group.group_id, round.at, account);
+      const openDetail = () => showDetail(group.group_id, round.at, account);
+      if (target.dataset.action === 'preview') showPreview(round.at, account, questionsOf(account)[target.dataset.index], openDetail);
+      else openDetail();
     });
     $('#closeCheck').addEventListener('click', () => $('#checkDialog').close());
     $('#checkDialog').addEventListener('close', () => {
@@ -309,58 +319,46 @@ function openDialog(at, a, title) {
   $('#checkTime').textContent = at ? `${time(at)} · ${a.model || '—'}` : '北京时间';
   $('#checkTitle').textContent = `${a.name} · ${title}`;
   if (!dialog.open) dialog.showModal();
-  return $('#checkContent');
+  const content = $('#checkContent');
+  content.onclick = null;
+  return content;
 }
 
-function showPreview(groupID, at, a, index) {
-  const q = questionsOf(a)[index];
+function showPreview(at, a, q, onBack, backLabel = '返回账户详情') {
   const content = openDialog(at, a, q.name + ' · 预览');
   const back = document.createElement('button');
   back.className = 'check-link';
-  back.textContent = '返回账户详情';
-  back.onclick = () => showDetail(groupID, at, a);
+  back.textContent = backLabel;
+  back.onclick = onBack;
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.referrerPolicy = 'no-referrer';
   frame.title = $('#checkTitle').textContent;
   frame.src = endpoint + '/preview/' + Number(q.preview_id);
-  content.onclick = null;
   content.replaceChildren(back, frame);
 }
 
-function showDetail(groupID, at, a) {
+function showDetail(groupID, at, a, backToHistory) {
   const content = openDialog(at, a, '账户详情');
-  content.innerHTML = detail(a) + '<button class="check-link" data-action="history">查看该账户最近 20 次检测</button>';
+  content.innerHTML = detail(a) + `<button class="check-link" data-action="history">${backToHistory ? '返回账户历史' : '查看该账户最近 20 次检测'}</button>`;
   content.onclick = ({ target }) => {
-    if (target.dataset.action === 'preview') showPreview(groupID, at, a, target.dataset.index);
-    if (target.dataset.action === 'history') return showHistory(groupID, a);
+    if (target.dataset.action === 'preview') {
+      showPreview(at, a, questionsOf(a)[target.dataset.index], () => showDetail(groupID, at, a, backToHistory));
+    }
+    if (target.dataset.action === 'history') return backToHistory ? backToHistory() : showHistory(groupID, a);
   };
-}
-
-function sharedValue(values) {
-  return values.every((value) => value === values[0]) ? values[0] : '';
 }
 
 function historyTable(history) {
-  const summaries = history.map((r) => accountSummary(r.accounts[0]));
-  const common = {
-    model: sharedValue(history.map((r) => r.accounts[0].model)),
-    title: sharedValue(summaries.flatMap((s) => s.questions.map((q) => q.name)))
-  };
-  const caption = [
-    common.model && `<span>请求模型 <b>${esc(common.model)}</b></span>`,
-    common.title && `<span>题目 <b>${esc(common.title)}</b></span>`
-  ].join('');
   const rows = history.map(({ at, manual, accounts: [account] }, index) => {
     const when = time(at) + (manual ? ' · 手动' : '');
     return `<tr data-index="${index}">
-      <td>${when}${!common.model && account.model ? `<small>${esc(account.model)}</small>` : ''}</td>
-      ${resultCells(account, summaries[index], common)}
-      <td><button class="check-link" aria-label="${when} 详情">详情</button></td>
+      <td>${when}</td>
+      ${resultCells(account, accountSummary(account), true)}
+      <td><button class="check-link" data-action="detail" aria-label="${when} 详情">详情</button></td>
     </tr>`;
   });
   return `<table aria-label="账户检测历史">
-    ${caption ? `<caption>${caption}</caption>` : ''}
     <thead><tr><th>检测时间</th>${resultHeaders}</tr></thead>
     <tbody>${rows.join('')}</tbody></table>`;
 }
@@ -370,7 +368,6 @@ async function showHistory(groupID, a) {
   const list = document.createElement('div');
   list.className = 'check-table check-history';
   list.textContent = '正在读取检测历史…';
-  content.onclick = null;
   content.replaceChildren(list);
   try {
     const data = await api(endpoint + '?group_id=' + groupID + '&account_id=' + a.account_id);
@@ -381,12 +378,25 @@ async function showHistory(groupID, a) {
       return;
     }
     list.innerHTML = historyTable(history);
-    $('#checkTime').textContent = `北京时间 · 最近 ${history.length} 次检测`;
+    const caption = `北京时间 · 最近 ${history.length} 次检测`;
+    $('#checkTime').textContent = caption;
     list.onclick = ({ target }) => {
       const row = target.closest('tr[data-index]');
       if (!row) return;
-      const selected = history[row.dataset.index];
-      showDetail(groupID, selected.at, selected.accounts[0]);
+      const { at, accounts: [account] } = history[row.dataset.index];
+      const scrollTop = content.scrollTop;
+      const back = () => {
+        openDialog(null, a, '账户历史').replaceChildren(list);
+        $('#checkTime').textContent = caption;
+        content.scrollTop = scrollTop;
+        target.focus?.({ preventScroll: true });
+      };
+      const { action, index } = target.dataset;
+      const questions = questionsOf(account);
+      const previews = action ? [] : questions.filter(canPreview);
+      const question = action === 'preview' ? questions[index] : previews.length === 1 && previews[0];
+      if (question) showPreview(at, account, question, back, '返回账户历史');
+      else showDetail(groupID, at, account, back);
     };
   } catch {
     list.innerHTML = '<button class="check-link">历史读取失败，点击重试</button>';

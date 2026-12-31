@@ -46,6 +46,9 @@ const selectRow = (action, index = '0') => ({
   dataset: { action, index },
   closest: () => ({ dataset: { group: '9', account: '1' } })
 });
+const clickHistory = (history, row, action, index) => history.onclick({
+  target: { dataset: { action, index }, closest: () => ({ dataset: { index: row } }) }
+});
 
 test('checks display group totals, multi-round results and per-account status filters', async () => {
   const { panel, element, list } = setup(() => ({ groups: [group] }));
@@ -162,14 +165,35 @@ test('history uses the selected group and account and opens only the chosen roun
   const [history] = content.children;
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
   assert.doesNotMatch(history.innerHTML, /<caption>|<old>|<svg>/);
-  assert.match(history.innerHTML, /08:00 · 手动<small>&lt;old&gt;/);
-  assert.match(history.innerHTML, /已完成<small>旧题 &lt;old&gt;/);
-  history.onclick({ target: { closest: () => ({ dataset: { index: '1' } }) } });
+  assert.deepEqual([...history.innerHTML.matchAll(/<th>([^<]+)<\/th>/g)].map((m) => m[1]),
+    ['检测时间', '请求模型', '指纹识别', '库内置信度', '题库检测', '累计耗时', '操作']);
+  assert.match(history.innerHTML, /08:00 · 手动<\/td>\s*<td>&lt;old&gt;<\/td>/);
+  assert.match(history.innerHTML, /旧题 &lt;old&gt;<br><button[^>]+data-action="preview" data-index="0">查看预览/);
+  assert.match(history.innerHTML, /data-action="detail"/);
+  content.scrollTop = 120;
+  for (const args of [['preview', '0'], []]) {
+    clickHistory(history, '1', ...args);
+    const [back, frame] = content.children;
+    assert.equal(back.textContent, '返回账户历史');
+    assert.equal(frame.src, '/api/v1/monitor/checks/preview/55');
+    assert.equal(frame.sandbox, 'allow-scripts');
+    assert.equal(frame.referrerPolicy, 'no-referrer');
+    assert.equal(content.onclick, null);
+    content.scrollTop = 0;
+    back.onclick();
+    assert.equal(content.children[0], history);
+    assert.equal(content.scrollTop, 120);
+    assert.match(element('#checkTime').textContent, /最近 2 次/);
+  }
+  clickHistory(history, '1', 'detail');
   assert.match(element('#checkTime').textContent, /<old>/);
+  assert.match(content.innerHTML, /旧题 &lt;old&gt;/);
   content.onclick({ target: selectRow('preview') });
   assert.equal(content.children[1].src, '/api/v1/monitor/checks/preview/55');
-  assert.equal(content.children[1].referrerPolicy, 'no-referrer');
-  assert.equal(content.onclick, null);
+  content.children[0].onclick();
+  assert.match(content.innerHTML, /返回账户历史/);
+  await content.onclick({ target: selectRow('history') });
+  assert.equal(content.children[0], history);
   await panel.load({ silent: true });
   assert.equal(requests.length, 2);
 });
@@ -275,10 +299,9 @@ test('history summarizes retries once and keeps individual attempts in the selec
   assert.match(history.innerHTML, /<th>累计耗时<\/th>/);
   assert.match(history.innerHTML, />0\.6s<\/td>/);
   assert.match(history.innerHTML, /重试成功 · 匹配/);
-  assert.match(history.innerHTML, /check-failed">最终失败/);
-  assert.match(history.innerHTML, /题 &lt;1&gt;/);
-  assert.doesNotMatch(history.innerHTML, /次尝试|连接超时|<details|<1>|<x>/);
-  history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
+  assert.match(history.innerHTML, /check-failed">题 &lt;1&gt;<br>最终失败/);
+  assert.doesNotMatch(history.innerHTML, /次尝试|连接超时|<details|<1>|<x>|data-action="preview"/);
+  clickHistory(history, '0');
   const detail = element('#checkContent').innerHTML;
   assert.match(detail, /<details class="check-attempts">/);
   assert.match(detail, /2 次尝试 · 累计耗时 0\.3s/);
@@ -287,32 +310,48 @@ test('history summarizes retries once and keeps individual attempts in the selec
   assert.doesNotMatch(detail, /<1>|<x>/);
 });
 
-test('history shows shared fields once and distinguishes ranking, waiting, review and skipped rounds', async () => {
+test('history repeats the model and question per round and distinguishes ranking, waiting, review and skipped rounds', async () => {
   const account = { ...accounts[0], model: fp.leader };
   const rounds = [
     { ...account, fingerprints: [{ ...fp, attempts: [{ ...firstAttempt, status: 'completed' }] }] },
     { ...account, fingerprints: [{ status: 'completed' }], questions: [{ ...html, preview_id: 0 }] },
     { ...account, fingerprints: [waiting], questions: [{ ...html, status: 'running' }] },
-    { ...account, fingerprints: [fp, fp], questions: [html, html] },
+    { ...account, fingerprints: [fp, fp], questions: [
+      { name: '摘要', format: 'text', status: 'completed', characters: 42 }, html, { ...html, name: '钟表', preview_id: 88 }
+    ] },
     { model: account.model, skipped: '停用 <x>' }
   ].map((a) => ({ at, accounts: [a] }));
   const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds }] }));
   await panel.load();
   await list.trigger('click', selectRow('history'));
-  const source = element('#checkContent').children[0].innerHTML;
+  const content = element('#checkContent');
+  const [history] = content.children;
+  const source = history.innerHTML;
   assert.match(element('#checkTime').textContent, /最近 5 次/);
   assert.equal(source.match(/<tr data-index=/g).length, 5);
-  assert.equal(source.match(/Model &lt;x&gt;/g).length, 1);
-  assert.equal(source.match(/风车 &lt;svg&gt;/g).length, 1);
-  assert.match(source, /check-complete">匹配<\/td>\s*<td[^>]*>80\.00%/);
+  assert.equal(source.match(/<td>Model &lt;x&gt;<\/td>/g).length, 5);
+  assert.equal(source.match(/风车 &lt;svg&gt;/g).length, 4);
+  assert.match(source, /check-complete">匹配 · Model &lt;x&gt;<\/td>\s*<td[^>]*>80\.00%/);
   assert.match(source, /check-review">仅排名<\/td>\s*<td[^>]*>—/);
-  assert.match(source, /check-review">待复核/);
+  assert.match(source, /check-review">风车 &lt;svg&gt;<br>无预览/);
   assert.match(source, /check-active">等待重试/);
-  assert.match(source, /check-active">执行中/);
+  assert.match(source, /check-active">风车 &lt;svg&gt;<br>执行中/);
   assert.match(source, /2\/2 轮匹配/);
-  assert.match(source, /已完成 2\/2 题/);
+  assert.match(source, /已完成 3\/3 题/);
   assert.match(source, /已跳过 · 停用 &lt;x&gt;/);
-  assert.doesNotMatch(source, /次尝试|<x>|<svg>|<iframe/);
+  assert.doesNotMatch(source, /<caption|次尝试|<x>|<svg>|<iframe/);
+  assert.deepEqual([...source.matchAll(/data-action="preview" data-index="(\d+)">([^<]+)/g)].map((m) => m.slice(1)),
+    [['0', '查看预览'], ['1', '风车 &lt;svg&gt;'], ['2', '钟表']]);
+  for (const [index, id] of [['1', 61], ['2', 88]]) {
+    clickHistory(history, '3', 'preview', index);
+    const [back, frame] = content.children;
+    assert.equal(frame.src, '/api/v1/monitor/checks/preview/' + id);
+    back.onclick();
+    assert.equal(content.children[0], history);
+  }
+  clickHistory(history, '3');
+  assert.match(content.innerHTML, /摘要/);
+  assert.match(content.innerHTML, /钟表/);
 });
 
 test('history can retry failed reads and display an empty result', async () => {
