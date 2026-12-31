@@ -11,8 +11,13 @@ function setup(fetchChecks) {
         value: '', innerHTML: '', textContent: '', open: false,
         setAttribute(name, value) { this[name] = value; },
         addEventListener(type, listener) { events.set(type, listener); },
-        trigger(type, target = this) { events.get(type)({ target }); },
-        replaceChildren(...items) { this.children = items; this.innerHTML = ''; },
+        trigger(type, target = this) { return events.get(type)({ target }); },
+        replaceChildren(...items) {
+          for (const item of this.children || []) item.isConnected = false;
+          for (const item of items) item.isConnected = true;
+          this.children = items;
+          this.innerHTML = '';
+        },
         showModal() { this.open = true; },
         close() { this.open = false; this.trigger('close'); }
       });
@@ -20,7 +25,7 @@ function setup(fetchChecks) {
     return nodes.get(id);
   };
   globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
-  globalThis.document = { querySelector: element, createElement: element };
+  globalThis.document = { querySelector: element, createElement: (tag) => element(Symbol(tag)) };
   globalThis.fetch = async (url) => ({ ok: true, json: () => fetchChecks(url) });
   return { panel: new ChecksPanel(), element, list: element('#checkList') };
 }
@@ -151,8 +156,8 @@ test('history uses the selected group and account and opens only the chosen roun
   await panel.load();
   list.trigger('click', selectRow('detail'));
   const content = element('#checkContent');
-  let history;
-  await content.onclick({ target: { dataset: { action: 'history' }, isConnected: true, replaceWith(node) { history = node; } } });
+  await content.onclick({ target: selectRow('history') });
+  const [history] = content.children;
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
   assert.match(history.innerHTML, /旧题 &lt;old&gt; · 已完成/);
   history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
@@ -212,4 +217,77 @@ test('text and JSON publish only summary fields, with invalid or empty responses
   assert.doesNotMatch(list.innerHTML, /data-account="1"/);
   assert.match(list.innerHTML, /无正文 · 0 字符/);
   assert.match(list.innerHTML, /42 字符 · JSON 无法解析/);
+});
+
+const firstAttempt = { at: '2026-12-30T00:01:15Z', status: 'failed', reason: '连接超时 <x>', duration_ms: 250 };
+const waiting = { status: 'waiting_retry', attempts: [firstAttempt], next_retry_at: '2026-12-30T00:02:20Z', duration_ms: 250 };
+
+test('waiting and retrying checks stay active and previous results stay separate from this round', async () => {
+  const member = {
+    account_id: 1, fingerprints: [waiting], questions: [{ ...waiting, name: '检查', status: 'running' }],
+    previous: { ...accounts[0], at: '2026-12-29T23:00:00Z' }
+  };
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: [member] }] }] }));
+  await panel.load();
+  element('#checkStatus').value = 'active';
+  element('#checkStatus').trigger('change');
+  assert.match(list.innerHTML, /已结束 0\/1/);
+  assert.match(list.innerHTML, /指纹匹配 0\/1/);
+  assert.match(list.innerHTML, /题目完成 0\/1/);
+  assert.match(list.innerHTML, /等待重试 · .*08:02:20/);
+  assert.match(list.innerHTML, /重试中/);
+  assert.match(list.innerHTML, /上轮参考 · .*07:00 · model-1 · 匹配 · Model &lt;x&gt;/);
+  assert.doesNotMatch(list.innerHTML, /失败 1|80.00%|data-action="preview"/);
+  list.trigger('click', selectRow('detail'));
+  const content = element('#checkContent');
+  assert.match(content.innerHTML, /上轮参考/);
+  assert.match(content.innerHTML, /08:01:15 · 请求失败 · .*连接超时 &lt;x&gt;/);
+  assert.doesNotMatch(content.innerHTML, /<x>|data-action="preview"/);
+  element('#closeCheck').trigger('click');
+  element('#checkStatus').value = 'failed';
+  element('#checkStatus').trigger('change');
+  assert.match(list.innerHTML, /没有符合筛选条件/);
+});
+
+test('history opens from the account row with escaped attempts and cumulative times counted once', async () => {
+  const last = { at: '2026-12-30T00:02:21Z', status: 'completed', duration_ms: 50 };
+  const member = { ...accounts[0],
+    fingerprints: [{ ...fp, attempts: [firstAttempt, last], duration_ms: 300 }],
+    questions: [{ name: '题 <1>', status: 'failed', attempts: [firstAttempt, { ...last, status: 'interrupted' }], duration_ms: 300 }]
+  };
+  const requests = [];
+  const { panel, list, element } = setup((path) => {
+    requests.push(path);
+    return { groups: [{ ...group, rounds: [{ at, accounts: [member] }] }] };
+  });
+  await panel.load();
+  assert.match(list.innerHTML, /重试成功 · 匹配/);
+  assert.match(list.innerHTML, /最终失败/);
+  assert.match(list.innerHTML, /失败 1/);
+  assert.match(list.innerHTML, /data-action="history">历史/);
+  await list.trigger('click', selectRow('history'));
+  assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
+  const [history] = element('#checkContent').children;
+  assert.match(history.innerHTML, /累计耗时 0\.6s/);
+  assert.match(history.innerHTML, /题 &lt;1&gt; · 2 次尝试 · 累计耗时 0\.3s/);
+  assert.match(history.innerHTML, /08:02:21 · 已中断 · 0\.05s/);
+  assert.match(history.innerHTML, /连接超时 &lt;x&gt;/);
+  assert.doesNotMatch(history.innerHTML, /<1>|<x>/);
+  history.onclick({ target: { closest: () => ({ dataset: { index: '0' } }) } });
+  assert.match(element('#checkContent').innerHTML, /<details class="check-attempts">/);
+  assert.match(element('#checkContent').innerHTML, /2 次尝试 · 累计耗时 0\.3s/);
+});
+
+test('a late history response cannot replace a reopened dialog', async () => {
+  let resolve;
+  const { panel, list, element } = setup((path) => path.includes('account_id')
+    ? new Promise((done) => { resolve = done; }) : { groups: [group] });
+  await panel.load();
+  const pending = list.trigger('click', selectRow('history'));
+  await Promise.resolve();
+  element('#closeCheck').trigger('click');
+  list.trigger('click', selectRow('detail'));
+  resolve({ groups: [] });
+  await pending;
+  assert.match(element('#checkContent').innerHTML, /有效样本 3\/3/);
 });
