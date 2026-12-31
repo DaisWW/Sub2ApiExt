@@ -21,6 +21,7 @@ var assets embed.FS
 type Server struct {
 	service        *monitor.Service
 	frameAncestors string
+	checkClient    *http.Client
 }
 
 func New(service *monitor.Service, frameAncestors ...string) *Server {
@@ -28,7 +29,11 @@ func New(service *monitor.Service, frameAncestors ...string) *Server {
 	if len(frameAncestors) > 0 {
 		policy = normalizeFrameAncestors(frameAncestors[0])
 	}
-	return &Server{service: service, frameAncestors: policy}
+	return &Server{service: service, frameAncestors: policy, checkClient: &http.Client{
+		Transport:     &http.Transport{IdleConnTimeout: time.Minute},
+		Timeout:       8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -41,6 +46,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/monitor/usage-ranking", s.usageRanking)
 	mux.HandleFunc("/api/v1/monitor/history", s.history)
 	mux.HandleFunc("/api/v1/monitor/alerts", s.alerts)
+	mux.HandleFunc("/api/v1/monitor/checks", s.checks)
+	mux.HandleFunc("/api/v1/monitor/checks/preview/{id}", s.checks)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})

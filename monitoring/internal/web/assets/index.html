@@ -29,6 +29,7 @@
         <nav class="page-tabs" role="tablist" aria-label="监控内容">
           <button class="page-tab" type="button" id="dashboardTab" role="tab" aria-selected="true" aria-controls="dashboardPanel" tabindex="0" data-monitor-tab="dashboard">实时监控</button>
           <button class="page-tab" type="button" id="usageTab" role="tab" aria-selected="false" aria-controls="usageSection" tabindex="-1" data-monitor-tab="usage">用量统计</button>
+          <button class="page-tab" type="button" id="checksTab" role="tab" aria-selected="false" aria-controls="checksSection" tabindex="-1" data-monitor-tab="checks">定时检测</button>
         </nav>
 
         <div id="dashboardPanel" role="tabpanel" aria-labelledby="dashboardTab">
@@ -178,6 +179,34 @@
             <div class="usage-entity-grid" id="usageEntityCardList" aria-live="polite"></div>
           </section>
         </section>
+        <section id="checksSection" role="tabpanel" aria-labelledby="checksTab" hidden>
+          <div class="overview-row">
+            <div>
+              <p class="eyebrow">SCHEDULED CHECKS</p>
+              <h2>分组检测结果</h2>
+            </div>
+            <div class="overview-controls select-wrap check-controls">
+              <select id="checkGroup" aria-label="检测分组"><option value="">全部分组</option></select>
+              <select id="checkModel" aria-label="请求模型"><option value="">全部模型</option></select>
+              <select id="checkStatus" aria-label="检测状态">
+                <option value="">全部状态</option>
+                <option value="complete">已完成</option>
+                <option value="review">待复核</option>
+                <option value="failed">执行失败</option>
+                <option value="active">排队或执行中</option>
+                <option value="skipped">已跳过</option>
+              </select>
+              <label>历史日期 <input type="date" id="checkDate"></label>
+              <button type="button" class="check-link" id="latestChecks" aria-pressed="true">最新</button>
+            </div>
+          </div>
+          <div class="check-meta">
+            <span id="checkInfo" role="status"></span>
+            <span>北京时间 · 管理员可在主站「账户测评 → 定时检测」中修改设置</span>
+          </div>
+          <div id="checkList"></div>
+          <p class="check-note">指纹置信度仅在参考库收录的型号之间比较。鹈鹕完成表示收到完整回答，请打开预览判断画面质量。检测结果不计入渠道健康状态。</p>
+        </section>
       </main>
       </div>
 
@@ -223,6 +252,16 @@
       </div>
     </dialog>
 
+    <dialog id="checkDialog" class="history-dialog" aria-labelledby="checkTitle">
+      <div class="dialog-head">
+        <div>
+          <p class="eyebrow" id="checkTime"></p>
+          <h2 id="checkTitle"></h2>
+        </div>
+        <button class="icon-button" id="closeCheck" title="关闭检测详情" aria-label="关闭检测详情">×</button>
+      </div>
+      <div id="checkContent"></div>
+    </dialog>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

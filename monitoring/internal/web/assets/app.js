@@ -1,4 +1,5 @@
 import { AlertCenter } from './js/alert-center.js';
+import { ChecksPanel } from './js/checks.js';
 import { DashboardPanel } from './js/dashboard.js';
 import { HistoryDialog } from './js/history-dialog.js';
 import { UsagePanel } from './js/usage.js';
@@ -10,12 +11,14 @@ let dashboard;
 const history = new HistoryDialog();
 dashboard = new DashboardPanel((target, name) => history.open(target, name));
 const usage = new UsagePanel((target, name, options) => history.open(target, name, options));
+const checks = new ChecksPanel();
 const alerts = new AlertCenter();
 let activePanel = 'dashboard';
 const tabButtons = [...document.querySelectorAll('[data-monitor-tab]')];
 const panels = {
   dashboard: $('#dashboardPanel'),
   usage: $('#usageSection'),
+  checks: $('#checksSection'),
 };
 
 tabButtons.forEach((button, index) => {
@@ -47,6 +50,7 @@ function selectPanel(panelName) {
 }
 
 function loadActivePanel(options) {
+  if (activePanel === 'checks') return checks.load(options);
   return activePanel === 'dashboard' ? dashboard.load(options) : usage.load(options);
 }
 
