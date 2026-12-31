@@ -12,15 +12,16 @@ import (
 // These are the only fields shared with the unauthenticated monitoring panel.
 // Never serialize Run, Result, account metadata or the saved plan here.
 type checkGroup struct {
-	ID            int64        `json:"group_id"`
-	Name          string       `json:"name"`
-	Enabled       bool         `json:"enabled"`
-	Start         string       `json:"start"`
-	End           string       `json:"end"`
-	Interval      int          `json:"interval_minutes"`
-	Next          *time.Time   `json:"next_at,omitempty"`
-	QuestionError string       `json:"question_error,omitempty"`
-	Rounds        []checkRound `json:"rounds"`
+	ID            int64                     `json:"group_id"`
+	Name          string                    `json:"name"`
+	Enabled       bool                      `json:"enabled"`
+	Start         string                    `json:"start"`
+	End           string                    `json:"end"`
+	Interval      int                       `json:"interval_minutes"`
+	Next          *time.Time                `json:"next_at,omitempty"`
+	QuestionError string                    `json:"question_error,omitempty"`
+	Rounds        []checkRound              `json:"rounds"`
+	Confidence    map[int64]checkConfidence `json:"confidence_by_account,omitempty"`
 }
 type checkRound struct {
 	At       time.Time      `json:"at"`
@@ -32,6 +33,11 @@ type checkAccount struct {
 	Name     string         `json:"name"`
 	Previous *previousCheck `json:"previous,omitempty"`
 	checkResults
+}
+type checkConfidence struct {
+	Rounds int `json:"rounds"`
+	Passed int `json:"passed"`
+	Total  int `json:"total"`
 }
 type previousCheck struct {
 	At time.Time `json:"at"`
@@ -117,44 +123,66 @@ func (s *Server) checks(w http.ResponseWriter, r *http.Request) {
 	jsonReply(w, 200, map[string]any{"groups": groups})
 }
 
+// Select visits before filtering out skipped or unfinished fingerprints. Both
+// the account history and its summary use this window, even on dated cards.
+const recentCheckVisits = `SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
+    WHERE h.group_id=p.group_id AND a.account_id=p.account_id ORDER BY h.at DESC,h.id DESC LIMIT 20`
+
+// Only the latest view shows a previous result for an unfinished account.
+const previousCheckID = `CASE WHEN EXISTS(SELECT 1 FROM check_items t JOIN results y
+    ON y.run_id=t.run_id AND y.account_id=t.account_id
+    WHERE t.round_id=c.id AND t.account_id=m.account_id AND y.status IN ('queued','running','waiting_retry'))
+    THEN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
+        WHERE h.group_id=p.group_id AND h.id<>c.id AND a.account_id=m.account_id
+        AND a.skipped='' ORDER BY h.at DESC,h.id DESC LIMIT 1) END`
+
+const checkConfidenceSQL = `pairs AS (SELECT DISTINCT group_id,account_id FROM visible),
+        scores AS MATERIALIZED (
+          SELECT p.group_id,p.account_id,m.round_id,t.run_id,
+            CASE WHEN json_extract(y.data,'$.fingerprint.verdict') IS NOT 'abnormal'
+              THEN json_extract(y.data,'$.fingerprint.analysis.probability') END AS score
+          -- Keep pairs outermost so SQLite looks up only the 20 selected visits per account.
+          FROM pairs p CROSS JOIN check_members m ON m.account_id=p.account_id AND m.round_id IN (` + recentCheckVisits + `)
+          LEFT JOIN check_items t ON t.round_id=m.round_id AND t.account_id=m.account_id AND t.position=0 AND m.skipped=''
+          LEFT JOIN results y ON y.run_id=t.run_id AND y.account_id=t.account_id AND y.status='completed'),
+        confidence AS (
+          SELECT group_id,account_id,COUNT(DISTINCT round_id) AS rounds,
+            COUNT(*) FILTER (WHERE score>0.75 AND score<=1) AS passed,
+            COUNT(*) FILTER (WHERE score BETWEEN 0 AND 1) AS total
+          FROM scores GROUP BY group_id,account_id HAVING COUNT(run_id)>0)`
+
 func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, error) {
 	args := []any{f.groupID, f.accountID}
 	var filter string
-	members := "LEFT JOIN check_members m ON m.round_id=c.id AND (?2=0 OR m.account_id=?2)"
-	reference := "0"
+	previous := "NULL"
 	switch {
 	case f.accountID != 0:
-		filter = `c.id IN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
-            WHERE h.group_id=p.group_id AND a.account_id=?2 ORDER BY h.at DESC,h.id DESC LIMIT 20)`
+		// The visit IDs are already scoped to the group. Repeating the group
+		// predicate here makes SQLite scan members before applying the limit.
+		filter = "c.id IN (" + recentCheckVisits + ")"
 	case !f.date.IsZero():
-		filter = "c.at>=?3 AND c.at<?4 AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=c.id)"
+		filter = "c.group_id=p.group_id AND c.at>=?3 AND c.at<?4"
 		args = append(args, f.date.Unix(), f.date.AddDate(0, 0, 1).Unix())
 	default:
 		filter = `c.id=(SELECT h.id FROM check_rounds h WHERE h.group_id=p.group_id
             AND EXISTS(SELECT 1 FROM check_members a WHERE a.round_id=h.id)
             ORDER BY h.at DESC,h.id DESC LIMIT 1)`
-		// Only the latest view needs a reference. A group cannot start another
-		// round while its preceding one is active. Skip absent/skipped members.
-		members = `LEFT JOIN check_members current ON current.round_id=c.id
-			LEFT JOIN check_members m ON m.account_id=current.account_id AND m.round_id IN (c.id,
-				CASE WHEN EXISTS(SELECT 1 FROM check_items t JOIN results y
-					ON y.run_id=t.run_id AND y.account_id=t.account_id
-					WHERE t.round_id=c.id AND t.account_id=current.account_id
-					AND y.status IN ('queued','running','waiting_retry'))
-				THEN (SELECT h.id FROM check_rounds h JOIN check_members a ON a.round_id=h.id
-					WHERE h.group_id=p.group_id AND h.id<>c.id AND a.account_id=current.account_id
-					AND a.skipped='' ORDER BY h.at DESC,h.id DESC LIMIT 1) END)
-			LEFT JOIN check_rounds ref ON ref.id=m.round_id AND ref.id<>c.id`
-		reference = "COALESCE(ref.at,0)"
+		previous = previousCheckID
 	}
 	rows, err := s.db.QueryContext(ctx, `WITH plans AS MATERIALIZED (
-        SELECT group_id,name,json_remove(data,'$.settings','$.question_ids') AS schedule,
+        SELECT group_id,?2 AS account_id,name,json_remove(data,'$.settings','$.question_ids') AS schedule,
           EXISTS(SELECT 1 FROM json_each(p.data,'$.question_ids') q WHERE length(q.value)=32 AND q.value NOT IN
             (SELECT json_extract(j.value,'$.id') FROM suites s,json_each(s.data,'$.questions') j)) AS missing
-        FROM schedules p WHERE ?1=0 OR p.group_id=?1)
+        FROM schedules p WHERE ?1=0 OR p.group_id=?1),
+        visible AS MATERIALIZED (
+          SELECT c.id,c.group_id,c.at,c.manual,m.account_id,`+previous+` AS previous_id
+          FROM plans p JOIN check_rounds c ON `+filter+`
+          JOIN check_members m ON m.round_id=c.id AND (?2=0 OR m.account_id=?2)),
+        `+checkConfidenceSQL+`
         SELECT p.group_id,p.name,p.schedule,p.missing,
+        COALESCE(k.rounds,0),COALESCE(k.passed,0),COALESCE(k.total,0),
         COALESCE(c.id,0),COALESCE(c.at,0),COALESCE(c.manual,0),COALESCE(m.account_id,0),
-        COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),`+reference+` AS previous_at,
+        COALESCE(m.name,''),COALESCE(m.model,''),COALESCE(m.skipped,''),COALESCE(ref.at,0) AS previous_at,
         json_extract(x.data,'$.attempts'),CASE WHEN x.status='waiting_retry' THEN json_extract(x.data,'$.retry_at_ms') ELSE 0 END,
         COALESCE(x.status,''),COALESCE(x.mark,''),COALESCE(json_extract(x.data,'$.duration_ms'),0),
         CASE WHEN i.format='bundle' THEN json_extract(b.data,'$.suite.questions['||x.question||'].name') ELSE COALESCE(i.name,'') END,
@@ -167,8 +195,10 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         CASE WHEN i.position=0 THEN COALESCE(NULLIF(json_extract(x.data,'$.model'),''),m.model) ELSE '' END,
         CASE WHEN i.position=0 THEN COALESCE(json_array_length(x.data,'$.fingerprint.samples'),0) ELSE 0 END,
         CASE WHEN i.position=0 THEN COALESCE(json_remove(json_extract(x.data,'$.fingerprint'),'$.samples'),'{}') END
-        FROM plans p LEFT JOIN check_rounds c ON c.group_id=p.group_id AND `+filter+`
-        `+members+`
+        FROM plans p LEFT JOIN visible c ON c.group_id=p.group_id
+        LEFT JOIN check_members m ON m.account_id=c.account_id AND m.round_id IN (c.id,c.previous_id)
+        LEFT JOIN check_rounds ref ON ref.id=m.round_id AND ref.id=c.previous_id
+        LEFT JOIN confidence k ON k.group_id=p.group_id AND k.account_id=m.account_id
         LEFT JOIN check_items i ON i.round_id=m.round_id AND i.account_id=m.account_id
         LEFT JOIN runs b ON i.format='bundle' AND b.id=i.run_id
         LEFT JOIN results x ON x.account_id=i.account_id AND x.run_id=i.run_id
@@ -186,6 +216,7 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 	var round *checkRound
 	var account *checkAccount
 	var lastRound int64
+	var confidence checkConfidence
 	now := time.Now()
 	for rows.Next() {
 		var plan, fp, attempts []byte
@@ -196,7 +227,8 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 		var question questionResult
 		var member checkAccount
 		var result checkResult
-		if err := rows.Scan(&groupID, &name, &plan, &missing, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped, &previousAt, &attempts, &retryAt,
+		if err := rows.Scan(&groupID, &name, &plan, &missing, &confidence.Rounds, &confidence.Passed, &confidence.Total,
+			&id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped, &previousAt, &attempts, &retryAt,
 			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Correct, &question.Trial, &question.Preview, &question.Characters, &question.JSONValid, &requested, &result.Samples, &fp); err != nil {
 			return nil, err
 		}
@@ -205,7 +237,8 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 			if err := json.Unmarshal(plan, &p); err != nil {
 				return nil, err
 			}
-			groups = append(groups, checkGroup{ID: groupID, Name: name, Enabled: p.Enabled, Start: p.Start, End: p.End, Interval: p.Interval, Rounds: []checkRound{}})
+			groups = append(groups, checkGroup{ID: groupID, Name: name, Enabled: p.Enabled, Start: p.Start, End: p.End, Interval: p.Interval,
+				Rounds: []checkRound{}, Confidence: make(map[int64]checkConfidence)})
 			g = &groups[len(groups)-1]
 			if missing {
 				g.QuestionError = errMissingQuestion.Error()
@@ -222,10 +255,10 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 			lastRound = id
 			account = nil
 		}
-		if member.ID == 0 {
-			continue
-		}
 		if account == nil || account.ID != member.ID {
+			if confidence.Rounds > 0 {
+				g.Confidence[member.ID] = confidence
+			}
 			round.Accounts = append(round.Accounts, member)
 			account = &round.Accounts[len(round.Accounts)-1]
 		}

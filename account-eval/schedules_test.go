@@ -269,6 +269,76 @@ func TestCheckFingerprintTarget(t *testing.T) {
 	}
 }
 
+func TestCheckListConfidence(t *testing.T) {
+	s, request := scheduleFixture(t)
+	_, err := s.store.db.ExecContext(context.Background(), `
+		INSERT INTO schedules VALUES(1,'A','{}'),(2,'B','{}');
+		WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<22)
+		INSERT INTO check_rounds SELECT n,CASE WHEN n=22 THEN 2 ELSE 1 END,1767312000+n-CASE WHEN n=1 THEN 86400 ELSE 0 END,0,0 FROM ids;
+		INSERT INTO check_members SELECT id,1,'A','M',CASE WHEN id=20 THEN 'skipped' ELSE '' END FROM check_rounds;
+		INSERT INTO check_members VALUES(21,2,'B','M',''),(21,3,'C','M','');
+		INSERT INTO runs(id,status,data) SELECT 'run'||id,'completed','{}' FROM check_rounds;
+		INSERT INTO check_items(round_id,account_id,position,run_id)
+			SELECT round_id,account_id,0,'run'||round_id FROM check_members WHERE account_id<>3;
+		INSERT INTO results(run_id,account_id,question,status,data)
+			SELECT run_id,account_id,0,CASE WHEN round_id=21 THEN 'running' ELSE 'completed' END,
+				json_object('fingerprint',json_object('verdict','mismatch','analysis',json_object('probability',
+				CASE WHEN round_id=22 THEN 0 WHEN round_id=2 THEN 0.75 ELSE 0.9 END)))
+			FROM check_items;
+		UPDATE results SET data='{"fingerprint":{"verdict":"abnormal","analysis":{"probability":1}}}' WHERE run_id='run19';
+		UPDATE results SET data='{}' WHERE run_id='run18';
+		INSERT INTO results(run_id,account_id,question,status,data) VALUES
+			('run2',1,1,'completed','{"fingerprint":{"analysis":{"probability":0.75001}}}'),
+			('run2',1,2,'completed','{"fingerprint":{"analysis":{"probability":1.1}}}'),
+			('run2',1,3,'failed','{"fingerprint":{"analysis":{"probability":0.99}}}');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(query string) []checkGroup {
+		t.Helper()
+		w := request("GET", "/internal/checks"+query, "", nil)
+		var data struct{ Groups []checkGroup }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil {
+			t.Fatal(w.Code, w.Body)
+		}
+		return data.Groups
+	}
+	// The most recent 20 visits include skipped/pending visits. Within that
+	// window 3..17 and the extra draw on visit 2 pass, exactly .75 does not.
+	want := checkConfidence{Rounds: 20, Passed: 16, Total: 17}
+	latest := read("")
+	if len(latest) != 2 || len(latest[0].Rounds) != 1 || len(latest[1].Rounds) != 1 {
+		t.Fatal("expected one latest round per group", latest)
+	}
+	if got := latest[0].Confidence; len(got) != 2 || got[1] != want || got[2] != (checkConfidence{Rounds: 1}) {
+		t.Fatal("wrong confidence by account", got)
+	}
+	if other := latest[1].Confidence[1]; other != (checkConfidence{Rounds: 1, Total: 1}) {
+		t.Fatal("same account in other group", other)
+	}
+	dated := read("?group_id=1&date=2026-01-02")[0]
+	if len(dated.Rounds) != 20 || len(dated.Confidence) != 2 || dated.Confidence[1] != want {
+		t.Fatal("expected one recent summary per account across dated rounds", dated.Confidence)
+	}
+	older := read("?date=2026-01-01")
+	if len(older[0].Rounds) != 1 || len(older[0].Confidence) != 1 || older[0].Confidence[1] != want ||
+		len(older[1].Rounds) != 0 || len(older[1].Confidence) != 0 {
+		t.Fatal("old dates must use the latest window for visible accounts only", older)
+	}
+	history := read("?group_id=1&account_id=1")[0]
+	if len(history.Rounds) != 20 || len(history.Confidence) != 1 || history.Confidence[1] != want {
+		t.Fatal("history must use the same window and exclude other accounts", history.Confidence)
+	}
+	if _, err := s.store.db.ExecContext(context.Background(), "UPDATE results SET status='completed' WHERE run_id='run21' AND account_id=1"); err != nil {
+		t.Fatal(err)
+	}
+	want.Passed++
+	want.Total++
+	if got := read("?group_id=1&account_id=1")[0].Confidence[1]; got != want {
+		t.Fatal("history must reflect newly completed results", got)
+	}
+}
+
 func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	s, request := scheduleFixture(t)
 	ctx := context.Background()
