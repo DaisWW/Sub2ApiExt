@@ -460,12 +460,55 @@ test('history repeats the model and question per round and distinguishes ranking
   assert.match(content.innerHTML, /钟表/);
 });
 
-test('history counts completed fingerprint scores strictly above 75% independently of the verdict', async () => {
+test('account cards show the same confidence as history without extra requests', async () => {
+  let calls = 0;
+  const stats = {
+    1: { rounds: 14, passed: 10, total: 14 },
+    2: { rounds: 2, passed: 0, total: 2 },
+    3: { rounds: 1, passed: 0, total: 0 }
+  };
+  const { panel, list, element } = setup(() => {
+    calls++;
+    if (calls === 1) return { groups: [{ ...group, confidence_by_account: stats }] };
+    const rounds = Array.from({ length: 14 }, (_, i) => ({ at, accounts: [{ ...accounts[0],
+      fingerprints: [{ ...fp, probability: i < 10 ? 0.8 : 0.75 }] }] }));
+    return { groups: [{ ...group, rounds, confidence_by_account: { 1: stats[1] } }] };
+  });
+  await panel.load();
+  assert.equal(calls, 1);
+  const cards = list.innerHTML.split('<li data-account=').slice(1);
+  assert.match(cards[0], /最近 14 次检测/);
+  assert.match(cards[1], /<strong>0\.00%<\/strong>/);
+  assert.match(cards[2], /<strong>—<\/strong>/);
+  assert.doesNotMatch(cards[3], /check-confidence/);
+  await list.trigger('click', selectRow('history'));
+  assert.equal(calls, 2);
+  for (const source of [cards[0], element('#checkContent').children[0].innerHTML]) {
+    assert.match(source, /第一候选置信度 &gt; 75% 的占比 <strong>71\.43%<\/strong>/);
+    assert.match(source, />通过 10 次</);
+    assert.match(source, />未通过 4 次</);
+  }
+});
+
+test('history uses its own current summary, independently of the card and legacy calculation', async () => {
+  const { panel, list, element } = setup((path) => ({
+    groups: [{ ...group, rounds: [{ at, accounts: [accounts[0]] }],
+      confidence_by_account: { 1: { rounds: 1, passed: path.includes('account_id') ? 0 : 1, total: 1 } } }]
+  }));
+  await panel.load();
+  assert.match(list.innerHTML, /<strong>100\.00%<\/strong>/);
+  await list.trigger('click', selectRow('history'));
+  const history = element('#checkContent').children[0].innerHTML;
+  assert.match(history, /<strong>0\.00%<\/strong>/);
+  assert.doesNotMatch(history, /check-scope/);
+});
+
+test('legacy history counts completed fingerprint scores strictly above 75% independently of the verdict', async () => {
   const rounds = [
     { fingerprints: [{ ...fp, probability: 0.75 }, { ...fp, probability: 0.75001, verdict: 'mismatch' }] },
     { fingerprints: [{ ...fp, probability: 0 }, { ...fp, probability: 1, attempts: [firstAttempt, firstAttempt] }] },
     { fingerprints: [fp, { ...fp, probability: 0.4 }, { ...fp, probability: 0.2 }] },
-    { fingerprints: [{ ...fp, status: 'failed' }, { ...fp, status: 'waiting_retry' }, { ...fp, probability: null }] },
+    { fingerprints: [{ ...fp, status: 'failed' }, { ...fp, status: 'waiting_retry' }, { ...fp, verdict: 'abnormal' }, { ...fp, probability: null }] },
     { skipped: '限流', fingerprints: [fp] },
     { questions: [html] }
   ].map((a) => ({ at, accounts: [{ account_id: 1, ...a }] }));
