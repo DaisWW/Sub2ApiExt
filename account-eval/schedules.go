@@ -224,6 +224,12 @@ func (s *Server) scheduleLoop(ctx context.Context) {
 		if err != nil && ctx.Err() == nil {
 			log.Print("定时检测调度失败，本次未补跑")
 		}
+		cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = s.store.purgeExpiredChecks(cleanup, now)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Print("定时检测历史清理未完成，下分钟重试")
+		}
 		timer := time.NewTimer(time.Until(now.Truncate(time.Minute).Add(time.Minute)))
 		select {
 		case <-ctx.Done():

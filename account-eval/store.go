@@ -15,16 +15,18 @@ type Store struct{ db *sql.DB }
 var errRunActive = errors.New("请等待所选任务结束后再删除")
 
 func openStore(ctx context.Context, path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// Foreign key cascades must stay enabled when database/sql replaces a connection.
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
+	_, err = db.ExecContext(ctx, `PRAGMA journal_mode=WAL;
 	CREATE TABLE IF NOT EXISTS suites(id TEXT PRIMARY KEY,data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS runs(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id),account_id INTEGER NOT NULL,question INTEGER NOT NULL,status TEXT NOT NULL,data TEXT NOT NULL DEFAULT '{}',mark TEXT NOT NULL DEFAULT '',UNIQUE(run_id,account_id,question));
 	CREATE TABLE IF NOT EXISTS run_operations(key TEXT PRIMARY KEY,digest TEXT NOT NULL,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE);
+	CREATE INDEX IF NOT EXISTS operation_run ON run_operations(run_id);
 	CREATE INDEX IF NOT EXISTS result_run ON results(run_id);
 	`+scheduleSchema+`
 	CREATE INDEX IF NOT EXISTS pending_retry ON results(json_extract(data,'$.retry_at_ms')) WHERE status='waiting_retry';

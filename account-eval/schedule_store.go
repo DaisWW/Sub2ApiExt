@@ -26,7 +26,55 @@ CREATE TABLE IF NOT EXISTS check_items(
   PRIMARY KEY(round_id,account_id,position));
 CREATE INDEX IF NOT EXISTS check_group_round ON check_rounds(group_id,id);
 CREATE INDEX IF NOT EXISTS check_group_time ON check_rounds(group_id,at,id);
+CREATE INDEX IF NOT EXISTS check_round_time ON check_rounds(at);
 CREATE INDEX IF NOT EXISTS check_item_run ON check_items(run_id,account_id);`
+
+// Release the single SQLite connection between rounds when catching up after downtime.
+func (s *Store) purgeExpiredChecks(ctx context.Context, now time.Time) error {
+	cutoff := now.Add(-7 * 24 * time.Hour).Unix()
+	for {
+		err := s.purgeCheckRound(ctx, cutoff)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (s *Store) purgeCheckRound(ctx context.Context, cutoff int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var round int64
+	err = tx.QueryRowContext(ctx, `SELECT c.id FROM check_rounds c
+		WHERE c.at<? AND NOT EXISTS (
+			SELECT 1 FROM check_items i JOIN runs r ON r.id=i.run_id
+			WHERE i.round_id=c.id AND r.status IN ('queued','running','cancelling'))
+		ORDER BY c.at,c.id LIMIT 1`, cutoff).Scan(&round)
+	if err != nil {
+		return err
+	}
+	// A batch belongs to every round that references it. Only its last
+	// round may remove the results and the batch itself.
+	const exclusiveRuns = `SELECT r.id FROM runs r
+		WHERE r.id IN (SELECT run_id FROM check_items WHERE round_id=?1)
+		AND NOT EXISTS (SELECT 1 FROM check_items i WHERE i.run_id=r.id AND i.round_id<>?1)`
+	for _, stmt := range []string{
+		`DELETE FROM results WHERE run_id IN (` + exclusiveRuns + `)`,
+		`DELETE FROM runs WHERE id IN (` + exclusiveRuns + `)`,
+		`DELETE FROM check_members WHERE round_id=?`,
+		`DELETE FROM check_rounds WHERE id=?`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, round); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
 
 // Resolve all due plans against the same library snapshot, inside the write
 // transaction. Fingerprint-only plans need no library read.
