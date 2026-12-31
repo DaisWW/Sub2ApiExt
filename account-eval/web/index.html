@@ -1,69 +1,147 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0c131e"><title>账户测评</title><link rel="stylesheet" href="styles.css"><script src="shared.js" defer></script><script src="preview.js" defer></script><script src="schedules.js" defer></script><script src="app.js" defer></script></head>
-<body>
-<header class="topbar"><div class="brand"><span class="brand-mark"><img src="icon.svg" alt="" width="24" height="24"></span><div><h1>账户测评</h1><small class="brand-subtitle">Sub2API evaluation</small></div></div><span class="admin-pill">管理员</span></header>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0c111a"><title>账户测评</title><link rel="stylesheet" href="styles.css"><script src="shared.js" defer></script><script src="preview.js" defer></script><script src="methods.js" defer></script><script src="schedules.js" defer></script><script src="app.js" defer></script></head>
+<body class="evaluation">
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0">
+<symbol id="i-lab" viewBox="0 0 24 24"><path d="M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z"/></symbol>
+<symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4h14v16H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z M3 17a2 2 0 0 1 2-2h14 M8 8h7 M8 11h4"/></symbol>
+<symbol id="i-clock" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9Z M12 7v5l3 2"/></symbol>
+<symbol id="i-history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7 M3 5v6h6 M12 7v5l3 2"/></symbol>
+<symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 6h10 M18 6h2 M4 12h2 M10 12h10 M4 18h9 M17 18h3 M18 6a2 2 0 1 0-4 0 2 2 0 1 0 4 0 M10 12a2 2 0 1 0-4 0 2 2 0 1 0 4 0 M17 18a2 2 0 1 0-4 0 2 2 0 1 0 4 0"/></symbol>
+<symbol id="i-user" viewBox="0 0 24 24"><path d="M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/></symbol>
+<symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3 M16 3h3a2 2 0 0 1 2 2v3 M3 16v3a2 2 0 0 0 2 2h3 M16 21h3a2 2 0 0 0 2-2v-3 M2 12h5l3-5 4 10 3-5h5"/></symbol>
+<symbol id="i-find" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M15 15l6 6"/></symbol>
+<symbol id="i-fp" viewBox="0 0 24 24"><path d="M5 5a10 10 0 0 1 14 0 M3 13a9 9 0 0 1 18 0 M5 18c1-2 1-3 1-5a6 6 0 0 1 12 0c0 2 0 4-1 7 M8 21c1-3 1-6 1-8a3 3 0 1 1 6 0c0 2-.3 7-1 9 M12 13c0 2 0 5-1 8 M21 16v1"/></symbol>
+<symbol id="i-met" viewBox="0 0 24 24"><path d="M4 8h16l-4-4 M20 16H4l4 4"/></symbol>
+<symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 20v-7h3v7z M10.5 20V9h3v11z M17 20V4h3v16z"/></symbol>
+<symbol id="i-launch" viewBox="0 0 24 24"><path d="M7 4l12 8-12 8Z"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-1 5 M20 5v6h-6"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v16 M5 13l7 7 7-7"/></symbol>
+<symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V4 M5 11l7-7 7 7"/></symbol>
+<symbol id="i-alert" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9 9 9 0 0 1 9 9Z M12 7v6 M12 16.5v.1"/></symbol>
+</svg>
+<header class="topbar">
+<div class="brand"><span class="brand-mark"><svg class="glyph" aria-hidden="true"><use href="#i-scan"/></svg></span><h1>账户测评</h1></div>
+<nav class="page-tabs" aria-label="工作区"><button data-tab="compose" class="active" aria-current="page"><svg class="glyph" aria-hidden="true"><use href="#i-lab"/></svg>测试工作台<span id="running-count"></span></button><button data-tab="schedules"><svg class="glyph" aria-hidden="true"><use href="#i-clock"/></svg>定时检测</button><button data-tab="library"><svg class="glyph" aria-hidden="true"><use href="#i-book"/></svg>题库</button><button data-tab="history"><svg class="glyph" aria-hidden="true"><use href="#i-history"/></svg>历史记录</button><button data-tab="setup"><svg class="glyph" aria-hidden="true"><use href="#i-gear"/></svg>入口设置</button></nav>
+<span class="admin-pill"><svg class="glyph" aria-hidden="true"><use href="#i-user"/></svg>管理员</span>
+</header>
 <main>
-<nav class="page-tabs" aria-label="工作区"><button data-tab="compose" class="active">测试工作台 <span id="running-count"></span></button><button data-tab="library">题库</button><button data-tab="history">历史记录</button><button data-tab="schedules">定时检测</button><button data-tab="setup">入口设置</button></nav>
 <div id="notice" role="status" hidden></div>
 <section id="login" class="panel" hidden><h2>请先登录主站管理员账户</h2><p>测评使用主站登录状态。登录后返回本页即可。</p><a href="/login" target="_top">前往主站登录</a><button id="reconnect">重新连接</button></section>
 <div id="workbench" hidden>
 <section id="compose" class="tab active">
-<div class="workspace-intro"><div><h2>开始一次测试</h2><p>选择账户和测试方式，进度与结果会显示在下方。</p></div><button id="open-library">管理题库</button></div>
+<div class="workspace-intro">
+<div><h2>新建测评</h2><p>选择账户与检测项目，确认预计用量后开始测试。</p></div>
+<button id="jump-run" hidden aria-controls="live-section"><span id="jump-status" class="badge"></span><span id="jump-progress"></span>查看结果 <svg class="glyph" aria-hidden="true"><use href="#i-down"/></svg></button>
+</div>
 <div class="test-columns">
-<div class="panel scope-panel"><div class="heading"><h2><span class="step">1</span>账户范围</h2><button id="reset-filters" class="subtle">重置筛选</button></div><div class="account-filters"><label class="filter-search">搜索<input id="account-search" placeholder="账户名称或 ID"></label><label>平台<select id="platform-filter"><option value="">全部平台</option></select></label><label>分组<select id="group-filter"><option value="">全部分组</option><option value="ungrouped">未分配分组</option></select></label><label>类型<select id="type-filter"><option value="">全部类型</option></select></label><label>状态<select id="status-filter"><option value="">全部状态</option><option value="active">正常</option><option value="inactive">停用</option><option value="error">错误</option><option value="rate_limited">限流中</option><option value="temp_unschedulable">临时不可调度</option><option value="unschedulable">已停调</option></select></label><label>隐私模式<select id="privacy-filter"><option value="">全部隐私模式</option><option value="__unset__">未设置</option><option value="training_off">Privacy</option><option value="training_set_cf_blocked">CF</option><option value="training_set_failed">Fail</option></select></label></div><div class="row selection-tools"><button id="select-visible">全选当前范围</button><button id="clear-selection" class="subtle">清空选择</button><span id="selection-count" class="muted"></span></div><div id="accounts" class="account-list"></div><p class="hint">同一批次内，重复选中的账户只测试一次。筛选不会清空已选账户。</p></div>
-<div class="panel config-panel"><div class="heading"><h2><span class="step">2</span>测试配置</h2><button id="refresh-models" class="subtle">刷新模型</button></div><fieldset class="eval-mode"><legend>测试方式</legend><label><input type="radio" name="eval-mode" value="suite" checked>题库做题</label><label><input type="radio" name="eval-mode" id="fp-mode" value="fingerprint">指纹识别</label></fieldset>
-<div id="suite-settings"><div class="row suite-picker"><label class="grow">测试题库<select id="test-suite"></select></label><button id="edit-test-suite">编辑题库</button></div><p class="hint">默认选择第一个已保存的题库，任务自动使用所选题库名称。</p><details class="question-preview"><summary id="test-suite-summary">选择一个已保存的题组</summary><div id="test-suite-preview"></div></details></div>
+<section class="panel scope-panel">
+<div class="heading"><h2><span class="step">1</span>选择账户</h2><button id="reset-filters" class="subtle">重置筛选</button></div>
+
+<div class="account-search"><label class="filter-search"><svg class="glyph" aria-hidden="true"><use href="#i-find"/></svg><input type="search" id="account-search" placeholder="搜索账户名称或 ID" aria-label="搜索账户名称或 ID"></label>
+<button id="toggle-filters" aria-expanded="false" aria-controls="account-filters"><svg class="glyph" aria-hidden="true"><use href="#i-gear"/></svg>筛选<span id="filter-count"></span></button></div>
+<div id="account-filters" class="account-filters" hidden><label>平台<select id="platform-filter"><option value="">全部平台</option></select></label><label>分组<select id="group-filter"><option value="">全部分组</option><option value="ungrouped">未分配分组</option></select></label><label>类型<select id="type-filter"><option value="">全部类型</option></select></label><label>状态<select id="status-filter"><option value="">全部状态</option><option value="active">正常</option><option value="inactive">停用</option><option value="error">错误</option><option value="rate_limited">限流中</option><option value="temp_unschedulable">临时不可调度</option><option value="unschedulable">已停调</option></select></label><label>隐私模式<select id="privacy-filter"><option value="">全部隐私模式</option><option value="__unset__">未设置</option><option value="training_off">Privacy</option><option value="training_set_cf_blocked">CF</option><option value="training_set_failed">Fail</option></select></label></div><div class="row selection-tools">
+<button id="select-visible" class="subtle">全选当前范围</button><button id="clear-selection" class="subtle">清空</button>
+<button id="selected-only" class="subtle" aria-pressed="false">只看已选</button></div>
+<div id="accounts" class="account-list"></div>
+<p id="selection-count" class="hint" role="status"></p>
+</section>
+<section class="panel config-panel">
+<div class="heading"><h2><span class="step">2</span>检测项目</h2><button id="test-library" type="button" class="subtle"><svg class="glyph" aria-hidden="true"><use href="#i-book"/></svg>管理题库</button></div>
+
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-fp"/></svg><span><b>模型指纹</b> Dubias<small>通过随机挑战核对候选型号</small></span><input id="fp-mode" type="checkbox"></label>
 <section id="fp-settings" hidden>
-<label>批次名称（可选）<input id="fp-name" maxlength="60" placeholder="指纹识别"></label>
 <p class="hint" id="fp-environment" role="status"></p>
+<details class="method-extra"><summary id="fp-summary">指纹参数</summary>
 <div class="row"><label>每轮样本<select id="fp-count"><option value="1">1 个 · 仅排名</option><option value="2">2 个 · 仅排名</option><option value="3" selected>3 个 · 可计算置信度</option></select></label><label>检测轮数<input id="fp-rounds" type="number" min="1" max="20" value="1"></label><label>轮内并发<select id="fp-parallel"><option>1</option><option>2</option><option selected>3</option></select></label></div>
 <label class="fp-check"><input id="fp-strict" type="checkbox">严格模式（需要 3 个有效且完整返回的样本）</label>
 <label class="fp-check"><input id="fp-tokenizer" type="checkbox">分词器探测（每账户另加最多 22 次请求，独立显示）</label>
 <div class="row"><label>响应方式<select id="fp-stream"><option value="">账户默认</option><option value="json">非流式 JSON</option></select></label><label>服务等级<select id="fp-tier"><option value="">上游默认</option><option value="default">default</option><option value="flex">flex</option><option value="fast">fast</option><option value="ultrafast">ultrafast</option></select></label></div>
-</section>
-<div id="model-settings"></div><div class="row"><label id="reasoning-label">OpenAI 推理强度<select id="reasoning"></select></label><label>单批账户并发<input id="concurrency" type="number" min="1" max="32" value="4"></label></div><p id="reasoning-hint" class="hint"></p><details class="advanced-settings"><summary>高级参数</summary><div id="protocol-settings"></div><div class="row"><label>单题超时（秒）<input id="timeout" type="number" min="5" max="3600" value="1200"></label><label>输出 Token 上限<input id="max-tokens" type="number" min="0" value="0"></label></div><p class="hint">Token 上限 0 使用默认值；Codex OAuth 需设为 0。Anthropic 必填时使用 16384。</p></details><div class="launch"><span id="run-estimate" class="muted"></span><button id="start-run" class="primary">开始测试</button></div><p class="hint">最多同时运行 2 批，共享 32 个账户并发名额。同一账户可跨批次同时请求。测试会产生上游用量，关闭页面后继续执行。</p></div>
+</details></section>
+<div class="comparison-options" id="test-methods">
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-met"/></svg><span><b>回答一致性</b> MET<small>与可信账户比较同题回答分布</small></span><input id="test-met" type="checkbox"></label>
+<label id="test-reference-label" hidden>对照账户 · 文本和 JSON 题各加测 2 次，LLMmap 除外<select id="test-reference"></select></label>
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-swap"/></svg><span><b>推理强度</b> SWAP<small>同一账户对比高低档答题表现</small></span><input id="test-swap" type="checkbox"></label>
+<label id="test-low-label" hidden>低档 · 有答案的题加测 1 次，高档使用所选推理强度<select id="test-low"><option>none</option><option>minimal</option><option selected>low</option><option>medium</option><option>high</option><option>xhigh</option></select></label>
+<p class="hint" id="test-method-note" role="status" hidden></p>
 </div>
-<div id="live-section" class="live-section"><div class="heading"><div><h2>当前测试</h2><p class="hint">等待、进度与回答都在这里更新。</p></div><button id="open-history">查看历史记录</button></div><div id="active-runs"></div><div id="live-empty" class="panel empty">选择题组和账户后开始测试，结果会显示在这里。</div><div id="live-detail"></div></div>
+<div class="row picker-tools"><strong id="test-question-count" class="grow" aria-live="polite"></strong><button id="test-clear-questions" type="button" class="subtle">清空</button><button id="test-only" type="button" aria-pressed="false" class="subtle">只看已选</button></div>
+<p class="hint" id="test-question-hint"></p>
+<div id="test-questions" class="question-picker" role="group" aria-labelledby="test-question-count" aria-describedby="test-question-hint"></div>
 </section>
-<section id="library" class="tab"><div class="workspace-intro"><div><h2>题库</h2><p>保存常用问题，下一次测试直接选择。修改题库会保留历史批次的原题。</p></div><button id="back-to-test">返回测试</button></div><div class="panel library-panel"><div class="heading"><h2>编辑题组</h2><button id="new-suite">新建题组</button></div><div class="row"><label class="grow">已保存的题组<select id="suite-select"></select></label><button id="copy-suite">复制</button><button id="delete-suite" class="danger subtle">删除</button></div><label>题组名称<input id="suite-name" maxlength="80" placeholder="例如：逻辑与 SVG 动画"></label><div id="questions"></div><div class="row"><button id="add-question">＋ 添加一道题</button><span id="suite-state" class="muted"></span></div><div class="launch"><button id="save-suite">保存题组</button><button id="use-suite" class="primary">保存并用于测试</button></div></div></section>
-<section id="history" class="tab"><div class="workspace-intro"><div><h2>历史记录</h2><p>查看做题和指纹批次的参数、原始回答及结果。</p></div><button id="refresh-runs">刷新记录</button></div><div class="history-columns"><aside class="panel history-list"><h2>测试批次</h2><div class="history-tools"><label><input id="select-all-runs" type="checkbox">全选已结束批次</label><div class="row"><span id="run-selection-count" class="muted">已选 0 个批次</span><button id="delete-selected-runs" class="danger" disabled>删除所选</button></div><p class="hint">仅支持删除已结束的批次，删除前需确认。</p></div><div id="runs"></div></aside><div id="history-detail"><div id="history-empty" class="panel empty">选择一个历史批次查看结果。</div></div></div></section>
+<section class="panel delivery-panel">
+<div class="heading"><h2><span class="step">3</span>模型与用量</h2><button id="refresh-models" class="subtle"><svg class="glyph" aria-hidden="true"><use href="#i-refresh"/></svg>刷新模型</button></div>
+<label>批次名称<input id="fp-name" maxlength="60" placeholder="选填，默认按项目命名"></label>
+<div id="model-settings"></div><div class="row"><label id="reasoning-label">OpenAI 推理强度<select id="reasoning"></select></label><label>单批账户并发<input id="concurrency" type="number" min="1" max="32" value="4"></label></div><p id="reasoning-hint" class="hint"></p><details class="advanced-settings"><summary>高级参数</summary><div id="protocol-settings"></div><div class="row"><label>单题超时（秒）<input id="timeout" type="number" min="5" max="3600" value="1200"></label><label>输出 Token 上限<input id="max-tokens" type="number" min="0" value="0"></label></div><p class="hint">Token 上限 0 使用默认值；Codex OAuth 需设为 0。Anthropic 必填时使用 16384。</p></details><div class="usage">
+<div class="usage-line">预计请求量 <strong id="request-total">—</strong></div>
+<div id="cost-breakdown"></div>
+<span id="run-estimate" role="status"></span>
+</div>
+<button id="start-run" class="primary" disabled><svg class="glyph" aria-hidden="true"><use href="#i-launch"/></svg>开始测试</button>
+<p class="hint">会产生上游用量。关闭页面后任务继续执行，最多同时运行 2 批，共享 32 个账户并发名额。</p>
+</section>
+</div>
+<div id="live-section" class="live-section" tabindex="-1"><div class="heading"><div><h2>当前测试</h2><p class="hint">等待、进度与回答都在这里更新。</p></div><div class="row"><button id="back-config" class="subtle"><svg class="glyph" aria-hidden="true"><use href="#i-up"/></svg>返回配置</button><button id="open-history"><svg class="glyph" aria-hidden="true"><use href="#i-history"/></svg>历史记录</button></div></div><div id="active-runs"></div><div id="live-empty" class="panel empty">勾选账户和检测项目后开始测试，结果会显示在这里。</div><div id="live-detail"></div></div>
+</section>
+<section id="library" class="tab"><div class="workspace-intro"><div><h2>题库</h2><p>保存常用问题，下一次测试直接选择。修改题库会保留历史批次的原题。</p></div><button id="back-to-test">返回测试</button></div><details class="panel library-panel benchmark-import"><summary>导入第三方题库 <small>GPQA · MedQA · LegalBench · LLMmap</small></summary>
+<p class="hint">仅使用获授权的原始文件。文件发到本站解析为草稿，审核并保存后才可勾选。LLMmap 需整组采集，再用本地分类器分析导出结果。</p>
+<div class="row"><label>题库<select id="import-kind"><option value="gpqa">GPQA Diamond · CSV</option><option value="medqa">MedQA · JSONL</option><option value="scalr">LegalBench SCALR · TSV</option><option value="llmmap">LLMmap 0.2 · queries JSON</option></select></label>
+<label>起始题号<input id="import-start" type="number" min="1" max="100000" value="1"></label><label>最多导入<input id="import-count" type="number" min="1" max="100" value="20"></label></div>
+<div class="row"><label class="grow">UTF-8 文件<input id="import-file" type="file" accept=".jsonl,.json,.csv,.tsv"></label><button id="import-preview">载入编辑器</button></div></details>
+<div class="panel library-panel"><div class="heading"><h2>编辑题组</h2><button id="new-suite">新建题组</button></div><div class="row"><label class="grow">已保存的题组<select id="suite-select"></select></label><button id="copy-suite">复制</button><button id="delete-suite" class="danger subtle">删除</button></div><label>题组名称<input id="suite-name" maxlength="80" placeholder="例如：逻辑与 SVG 动画"></label><div id="questions"></div><div class="row"><button id="add-question">＋ 添加一道题</button><span id="suite-state" class="muted"></span></div><div class="launch"><button id="save-suite">保存题组</button><button id="use-suite" class="primary">保存并用于测试</button></div></div></section>
+<section id="history" class="tab"><div class="workspace-intro"><div><h2>历史记录</h2><p>按批次核对进度、指纹结果和答题表现。</p></div><button id="refresh-runs"><svg class="glyph" aria-hidden="true"><use href="#i-refresh"/></svg>刷新记录</button></div><div class="history-columns"><aside class="panel history-list"><h2>测试批次</h2><div class="history-tools"><label><input id="select-all-runs" type="checkbox">全选已结束批次</label><div class="row"><span id="run-selection-count" class="muted">已选 0 个批次</span><button id="delete-selected-runs" class="danger" disabled>删除所选</button></div><p class="hint">仅支持删除已结束的批次，删除前需确认。</p></div><div id="runs"></div></aside><div id="history-detail"><div id="history-empty" class="panel empty">选择一个历史批次查看结果。</div></div></div></section>
 <section id="schedules" class="tab">
-<div class="workspace-intro"><div><h2>定时检测</h2><p>北京时间执行。内网可查看题名、检测摘要和 HTML 预览。</p></div><button id="schedule-refresh">刷新计划与题库</button></div>
+<div class="workspace-intro"><div><h2>定时检测</h2><p>北京时间执行。内网可查看题名、检测摘要和 HTML 预览。</p></div><button id="schedule-refresh"><svg class="glyph" aria-hidden="true"><use href="#i-refresh"/></svg>刷新计划与题库</button></div>
 <div id="schedule-status" class="panel empty" role="status">正在读取检测计划…</div>
 <form id="schedule-form" class="test-columns" hidden>
-<div class="panel">
-<div class="heading"><h2><span class="step">1</span>分组与时间</h2><label class="fp-check"><input id="schedule-enabled" type="checkbox">启用定时检测</label></div>
+<section class="panel time-panel">
+<div class="heading"><h2><span class="step">1</span>分组与时间</h2><label class="switch"><input id="schedule-enabled" type="checkbox">启用定时检测</label></div>
+<div id="schedule-plan-state" role="status"></div>
 <label>检测分组<select id="schedule-group"></select></label>
 <details id="schedule-copy"><summary>同时应用到其他分组</summary><div id="schedule-groups"></div></details>
 <fieldset id="schedule-days" class="eval-mode"><legend>执行日期</legend></fieldset>
 <div class="row"><label>开始时间<input id="schedule-start" type="time" required></label><label>结束时间<input id="schedule-end" type="time" required></label><label>间隔（分钟）<input id="schedule-interval" type="number" min="1" max="1440" required></label></div>
 <div class="row"><label>自动重试次数<select id="schedule-retry-count"><option value="0">0 · 不重试</option><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option></select></label><label>首次等待（秒）<input id="schedule-retry-delay" type="number" min="1" max="3600" required></label></div>
 <p id="schedule-retry-hint" class="hint"></p>
-<div class="schedule-plan" aria-live="polite"><strong id="schedule-estimate"></strong><div id="schedule-times"></div></div>
-<p class="hint">从开始时间起按间隔执行，结束时停止发起新请求。每轮读取最新分组成员，共享账户的相同检测只计一次。上轮未结束时跳过本轮。</p>
-<div class="launch"><button id="schedule-run" type="button">立即检测</button><span class="hint">使用已保存的设置，不受执行时间限制，失败后不自动重试。</span></div>
-</div>
-<div class="panel">
-<div class="heading"><h2><span class="step">2</span>检测项目与模型</h2></div>
-<label class="fp-check"><input id="schedule-fp" type="checkbox">指纹识别</label>
-<fieldset id="schedule-fp-options">
+<details class="schedule-rules"><summary>执行与跳过规则</summary><p class="hint">结束时停止发起新请求。上轮未结束或缺少 MET 对照时跳过本轮。每轮按最新分组成员执行，共享账户的相同检测只计一次。</p></details>
+<div class="launch"><button id="schedule-run" type="button">立即检测</button><span class="hint">使用已保存的设置，不受时段限制，失败后不自动重试。</span></div>
+</section>
+<section class="panel config-panel">
+<div class="heading"><h2><span class="step">2</span>检测项目</h2><button id="schedule-library" type="button" class="subtle"><svg class="glyph" aria-hidden="true"><use href="#i-book"/></svg>管理题库</button></div>
+
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-fp"/></svg><span><b>模型指纹</b> Dubias<small>通过随机挑战核对候选型号</small></span><input id="schedule-fp" type="checkbox"></label>
+<fieldset id="schedule-fp-options"><details class="method-extra"><summary id="schedule-fp-summary">指纹参数</summary>
 <div class="row"><label>每轮样本<select id="schedule-count"><option>1</option><option>2</option><option>3</option></select></label><label>检测轮数<input id="schedule-rounds" type="number" min="1" max="20" required></label><label>轮内并发<select id="schedule-parallel"><option>1</option><option>2</option><option>3</option></select></label></div>
 <label class="fp-check"><input id="schedule-strict" type="checkbox">严格模式（3 个有效样本才能计算置信度）</label>
-</fieldset>
-<div class="row"><strong id="schedule-question-count" class="grow" aria-live="polite"></strong><button id="schedule-library" type="button">前往题库</button></div>
+</details></fieldset>
+<div class="comparison-options" id="schedule-methods">
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-met"/></svg><span><b>回答一致性</b> MET<small>与可信账户比较同题回答分布</small></span><input id="schedule-met" type="checkbox"></label>
+<label id="schedule-reference-label" hidden>对照账户 · 文本和 JSON 题各加测 2 次，LLMmap 除外<select id="schedule-reference"></select></label>
+<label class="method"><svg class="glyph" aria-hidden="true"><use href="#i-swap"/></svg><span><b>推理强度</b> SWAP<small>同一账户对比高低档答题表现</small></span><input id="schedule-swap" type="checkbox"></label>
+<label id="schedule-low-label" hidden>低档 · 有答案的题加测 1 次，高档使用所选推理强度<select id="schedule-low"><option>none</option><option>minimal</option><option selected>low</option><option>medium</option><option>high</option><option>xhigh</option></select></label>
+<p class="hint" id="schedule-method-note" role="status" hidden></p>
+</div>
+<div class="row picker-tools"><strong id="schedule-question-count" class="grow" aria-live="polite"></strong><button id="schedule-clear-questions" type="button" class="subtle">清空</button><button id="schedule-only" type="button" aria-pressed="false" class="subtle">只看已选</button></div>
 <p class="hint" id="schedule-question-hint"></p>
-<div id="schedule-questions" role="group" aria-labelledby="schedule-question-count" aria-describedby="schedule-question-hint"></div>
+<div id="schedule-questions" class="question-picker" role="group" aria-labelledby="schedule-question-count" aria-describedby="schedule-question-hint"></div>
+</section>
+<section class="panel delivery-panel">
+<div class="heading"><h2><span class="step">3</span>模型与用量</h2></div>
 <div id="schedule-model-settings"></div>
 <div class="row"><label id="schedule-reasoning-label">OpenAI 推理强度<select id="schedule-reasoning"></select></label><label>单批账户并发<input id="schedule-concurrency" type="number" min="1" max="32" required></label></div>
 <details class="advanced-settings"><summary>高级参数</summary><div id="schedule-protocol-settings"></div><div class="row"><label>单题超时（秒）<input id="schedule-timeout" type="number" min="5" max="3600" required></label><label>输出 Token 上限<input id="schedule-max-tokens" type="number" min="0" required></label></div><p class="hint">Token 上限 0 使用默认值，Codex OAuth 需设为 0。</p></details>
-<div class="launch"><span class="hint">检测会产生上游用量，关闭页面后仍会执行。</span><button id="schedule-save" type="submit" class="primary">保存设置</button></div>
-</div>
+<div class="usage schedule-plan" aria-live="polite"><div class="usage-line">执行日预估</div><strong id="schedule-estimate"></strong><div id="schedule-times"></div></div>
+<button id="schedule-save" type="submit" class="primary">保存设置</button>
+<p class="hint">检测会产生上游用量。保存已启用的计划后，将按北京时间自动执行。</p>
+</section>
 </form>
 </section>
 <div id="run-detail" class="run-detail" hidden>
-<div class="panel run-overview"><div class="heading detail-heading"><div class="detail-info"><span id="detail-status" class="badge"></span><h2 id="detail-title"></h2><p id="detail-meta" class="hint"></p></div><div class="row detail-actions"><button id="cancel-run" class="danger">取消任务</button><button id="export-run">导出 JSON</button><button id="delete-run" class="danger subtle" hidden>删除此批次</button></div></div><div id="result-counts" class="result-counts"></div><div class="run-progress"><progress id="detail-progress" max="1" value="0"></progress><span id="detail-progress-text"></span></div><details class="run-snapshot"><summary>查看本次问题和请求参数快照</summary><pre id="run-snapshot"></pre></details></div>
-<div class="row result-tools"><h3>账户结果</h3><label><span id="compare-label">按题目对比</span><select id="question-filter"></select></label><label>结果筛选<select id="result-filter"><option value="">全部结果</option><option value="completed">完成</option><option value="failed">失败 / 中断</option><option value="pass">标记：通过</option><option value="fail">标记：不通过</option><option value="review">标记：待复核</option></select></label><button id="retry-run" class="primary" aria-describedby="retry-hint" disabled>一键重试失败项（0）</button><button id="retry-round" hidden disabled>整轮重测失败项</button><p id="retry-hint" class="hint"></p></div><div id="results" class="result-grid"></div><button id="more-results" hidden>显示更多账户</button></div>
+<div class="panel run-overview"><div class="heading detail-heading"><div class="detail-info"><span id="detail-status" class="badge"></span><h2 id="detail-title"></h2><p id="detail-meta" class="hint"></p></div><div class="row detail-actions"><button id="cancel-run" class="danger">取消任务</button><button id="export-run">导出 JSON</button><button id="delete-run" class="danger subtle" hidden>删除此批次</button></div></div><div id="result-counts" class="result-counts" aria-label="批次执行状态"></div>
+<div class="run-progress"><div class="progress-track" id="detail-progress" role="progressbar" aria-label="已处理比例" aria-valuemin="0" aria-valuemax="100"><span id="progress-done"></span><span id="progress-failed"></span><span id="progress-running"></span></div><span id="detail-progress-text"></span></div><button id="show-attention" class="attention" aria-controls="results" hidden><svg class="glyph" aria-hidden="true"><use href="#i-alert"/></svg><strong id="attention-total"></strong><span id="attention-reasons"></span><b>跨题查看 →</b></button>
+<details class="run-snapshot"><summary>查看本次问题和请求参数快照</summary><pre id="run-snapshot"></pre></details></div>
+<div id="comparisons" class="panel" hidden></div>
+<div id="result-tools" class="row result-tools"><h3>账户结果</h3><label><span id="compare-label">按题目对比</span><select id="question-filter"></select></label><label>结果筛选<select id="result-filter"><option value="">全部结果</option><option value="attention">需要关注</option><option value="running">执行中</option><option value="queued">等待 / 重试</option><option value="completed">请求完成</option><option value="failed">失败 / 中断</option><option value="correct">自动判分 · 正确</option><option value="wrong">自动判分 · 答错</option><option value="pass">标记：通过</option><option value="fail">标记：不通过</option><option value="review">标记：待复核</option></select></label><button id="retry-run" aria-describedby="retry-hint" disabled>一键重试失败项（0）</button><button id="retry-round" hidden disabled>整轮重测失败项</button><p id="retry-hint" class="hint"></p><span id="result-scope" class="hint" role="status"></span></div><div id="results" class="result-grid"></div><button id="more-results" hidden>显示更多结果</button></div>
 <section id="setup" class="tab"><div class="panel setup"><h2>管理员额外入口</h2><p>在主站侧栏安装「账户测评」和「请求记录」两个管理员入口。下方名称和图标仅用于账户测评。</p><label>测评入口名称<input id="menu-label" placeholder="留空沿用现有名称" maxlength="16"></label><label>入口地址<input id="menu-url" readonly></label><div class="icon-upload"><img id="icon-preview" src="icon.svg" width="48" height="48" alt="入口图标预览"><label>上传 SVG 图标<input id="icon-file" type="file" accept=".svg,image/svg+xml"></label><button id="reset-icon">使用默认图标</button></div><p class="hint">支持不超过 10KB 的静态 SVG。上传时校验结构，拒绝脚本、外链、图片及事件属性。图标直接保存到菜单配置，无需图床。</p><button id="install-menu" class="primary">安装 / 更新管理员入口</button><p class="hint">保留其他菜单。安装后刷新主站侧栏即可看到两个入口。</p></div></section>
 </div></main>
 <dialog id="delete-runs-dialog" aria-labelledby="delete-runs-title" aria-describedby="delete-runs-warning"><form method="dialog"><h2 id="delete-runs-title">确认删除历史记录？</h2><p id="delete-runs-count"></p><ul id="delete-runs-list"></ul><p id="delete-runs-warning">将永久删除这些批次的回答、请求快照和人工标记，无法撤销。已保存的题库会保留。</p><div class="row"><button value="cancel" autofocus>取消</button><button value="delete" class="danger">确认删除</button></div></form></dialog>

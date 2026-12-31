@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 
-const source = readFileSync(new URL('./web/schedules.js', import.meta.url), 'utf8');
+const source = ['methods', 'schedules'].map((name) => readFileSync(new URL(`./web/${name}.js`, import.meta.url), 'utf8')).join('\n');
 const app = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 const html = readFileSync(new URL('./web/index.html', import.meta.url), 'utf8');
 
@@ -11,7 +11,7 @@ function setup(items = []) {
   const requests = [], fields = new Map();
   function el(tag, attrs = {}, textContent = '') {
     return {
-      ...attrs, tag, textContent, children: [], validity: { valid: true },
+      ...attrs, tag, textContent, children: [], style: {}, validity: { valid: true },
       append(...nodes) { this.children.push(...nodes); },
       contains(node) { return this.children.some((child) => child.children?.includes(node)); },
       prepend(...nodes) { this.children.unshift(...nodes); },
@@ -40,7 +40,7 @@ function setup(items = []) {
   ];
   const context = vm.createContext({
     $, state, el, structuredClone, crypto, guard: (fn) => fn, notice() {}, confirm: () => true,
-    platformLabels: {}, reasoningLabels: { max: '最高' },
+    platformLabels: {}, reasoningLabels: { low: '低', high: '高', max: '最高' },
     api: async (path, options) => {
       if (path === 'suites') return suites;
       if (options) requests.push([path, options.method, JSON.parse(options.body)]);
@@ -296,4 +296,108 @@ test('batch save confirms targets and rejects duplicate submits while pending', 
   await Promise.all([save(), save()]);
   assert.equal(requests.length, 1);
   assert.equal(form.inert, false);
+});
+
+test('method picker supports cross-suite selection, bulk clear, paired costs and reloading', async () => {
+  const { context, $, form, requests, questions, save, suites } = setup();
+  context.state.benchmarks = [{ name: '生成推理', questions: [{ id: 'logic-01', benchmark: 'logic', format: 'text', name: '计数' }] }];
+  context.state.accounts[1].group_ids.push(7);
+  await context.loadSchedules();
+  const groups = $('#schedule-questions').children;
+  const toggle = (i) => groups[i].children[0].children[0].onclick({ preventDefault() {} });
+  toggle(0);
+  toggle(2);
+  assert.deepEqual(questions().filter((q) => q.checked).map((q) => q.value), ['t', 'h', 'logic-01']);
+  $('#schedule-met').checked = $('#schedule-swap').checked = true;
+  form.oninput({ target: $('#schedule-met') });
+  assert.equal($('#schedule-save').disabled, true);
+  $('#schedule-reference').value = 1;
+  form.oninput({ target: $('#schedule-reference') });
+  assert.equal($('#schedule-save').disabled, false);
+  assert.match($('#schedule-estimate').textContent, /154 次请求/);
+  await save();
+  const plan = requests[0][2].schedule;
+  assert.equal(plan.settings.swap_low, 'low');
+  assert.equal(plan.settings.met_reference_id, 1);
+  const group = { id: 7, plan };
+  context.editSchedule(group, new Map([[7, group]]), suites);
+  assert.ok($('#schedule-met').checked && $('#schedule-swap').checked);
+  assert.equal($('#schedule-reference').value, 1);
+  assert.equal($('#schedule-run').disabled, false);
+  $('#schedule-clear-questions').onclick();
+  assert.equal($('#schedule-run').disabled, true);
+  assert.equal($('#schedule-save').disabled, true);
+  assert.equal(questions().filter((q) => q.checked).length, 0);
+});
+
+test('method rules separate fingerprint, open questions and graded probes', () => {
+  const { context } = setup();
+  const accounts = [{ platform: 'openai' }, { platform: 'openai' }];
+  const estimate = (qs, settings) => context.methodEstimate(qs, settings, accounts);
+  const plain = { format: 'text' }, graded = { ...plain, expected: 'ok' }, html = { format: 'html' };
+  assert.equal(estimate([plain, graded, html], { met_reference_id: 1, reasoning: 'high', swap_low: 'low' }).requests, 8);
+  const pair = { met_reference_id: 1, reasoning: 'high', swap_low: 'low' };
+  const small = estimate([graded], pair);
+  assert.equal(small.issue, '');
+  assert.match(small.note, /MET.*SWAP.*8 道/);
+  assert.equal(estimate(Array(8).fill(graded), pair).note, '');
+  assert.match(estimate([html], { met_reference_id: 1 }).issue, /MET/);
+  assert.match(estimate([plain], { swap_low: 'low' }).issue, /标准答案/);
+  assert.match(estimate([{ benchmark: 'llmmap' }], {}).issue, /8 道题/);
+  assert.match(estimate([graded], { swap_low: 'high', reasoning: 'low' }).issue, /推理强度/);
+  accounts[0].model_metadata = { m: { supported_reasoning_levels: ['high'] } };
+  assert.match(estimate([graded], { ...pair, models: { openai: 'm' } }).issue, /不支持低档/);
+});
+
+test('a missing MET reference can be paused without losing the original plan', async () => {
+  const plan = { group_id: 7, enabled: true, weekdays: [1], start: '08:00', end: '22:00', interval_minutes: 120,
+    question_ids: ['t'], settings: { models: { openai: 'm-1' }, met_reference_id: 98, concurrency: 4, timeout_seconds: 1200, max_tokens: 0 } };
+  const { context, $, form, requests, save } = setup([plan]);
+  await context.loadSchedules();
+  assert.equal($('#schedule-run').disabled, true);
+  assert.equal($('#schedule-save').disabled, true);
+  assert.match($('#schedule-estimate').textContent, /对照账户/);
+  $('#schedule-enabled').checked = false;
+  form.oninput({ target: $('#schedule-enabled') });
+  await save();
+  assert.deepEqual(requests[0][2].schedule, { ...plan, enabled: false });
+});
+
+test('MET estimate skips groups without an active pair and deduplicates shared accounts', async () => {
+  const plan = { group_id: 7, enabled: true, weekdays: [1], start: '08:00', end: '10:00', interval_minutes: 120,
+    question_ids: ['t'], settings: { models: { openai: 'm-1' }, met_reference_id: 1 } };
+  const { context, $, form, save, requests } = setup([plan]);
+  const { accounts } = context.state;
+  await context.loadSchedules();
+  const estimate = () => $('#schedule-estimate').textContent;
+  assert.match(estimate(), /0 个可用账户.*0 次请求.*MET.*跳过/);
+  assert.equal($('#schedule-save').disabled, false);
+  const extra = $('#schedule-groups').children[0].children[0];
+  extra.checked = true;
+  form.oninput({ target: extra });
+  assert.match(estimate(), /2 个可用账户.*6 次请求.*MET.*跳过/);
+  accounts[2].schedulable = true;
+  form.oninput({ target: extra });
+  assert.match(estimate(), /3 个可用账户.*9 次请求/);
+  assert.doesNotMatch(estimate(), /跳过/);
+  accounts[0].schedulable = false;
+  form.oninput({ target: extra });
+  assert.match(estimate(), /0 个可用账户.*0 次请求.*MET.*跳过/);
+  await save();
+  assert.equal(requests.length, 1);
+});
+
+test('MET batch save checks reference membership and a target in each group', async () => {
+  const { context, $, form, save, requests, questions } = setup();
+  context.state.accounts[2].group_ids = [];
+  await context.loadSchedules();
+  const extra = $('#schedule-groups').children[0].children[0];
+  extra.checked = $('#schedule-met').checked = $('#schedule-enabled').checked = questions()[0].checked = true;
+  form.oninput({ target: extra });
+  $('#schedule-reference').value = 1;
+  form.oninput({ target: $('#schedule-reference') });
+  assert.equal($('#schedule-save').disabled, true);
+  assert.match($('#schedule-estimate').textContent, /MET.*待测账户/);
+  await save();
+  assert.equal(requests.length, 0);
 });

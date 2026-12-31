@@ -55,33 +55,6 @@ async function loadSchedules() {
   } finally { form.inert = false; }
 }
 
-function fillScheduleQuestions(suites, ids) {
-  const box = $('#schedule-questions'), missing = new Set(ids);
-  box.replaceChildren();
-  box.scrollTop = 0;
-  function addQuestion(list, id, name, format, checked) {
-    const label = el('label', { class: 'fp-check' });
-    const input = el('input', { type: 'checkbox', name: 'question_ids', value: id });
-    input.checked = checked;
-    label.append(input, name, el('small', {}, format));
-    list.append(label);
-  }
-  for (const suite of suites) {
-    const list = el('fieldset');
-    list.append(el('legend', {}, suite.name));
-    for (const q of suite.questions) addQuestion(list, q.id, q.name, q.format === 'text' ? '文本' : q.format.toUpperCase(), missing.delete(q.id));
-    box.append(list);
-  }
-  $('#schedule-question-hint').textContent = suites.length ? '可跨题组多选，改题后下一轮生效。' : '暂无已保存的题目，请先前往题库保存题组。';
-  if (missing.size) {
-    const list = el('fieldset', { class: 'missing' });
-    list.append(el('legend', {}, '题目已失效，取消勾选并保存即可移除'));
-    for (const id of missing) addQuestion(list, id, id, '失效', true);
-    box.prepend(list);
-  }
-  return missing;
-}
-
 function fillScheduleForm(group, groups) {
   const saved = group.plan, settings = saved?.settings;
   const fp = settings?.fingerprint || { count: 3, rounds: 1, parallel: 3 };
@@ -96,6 +69,9 @@ function fillScheduleForm(group, groups) {
   $('#schedule-retry-count').value = saved?.retry_count ?? 1;
   $('#schedule-retry-delay').value = saved?.retry_delay_seconds ?? 60;
   $('#schedule-fp').checked = !saved || !!settings.fingerprint;
+  $('#schedule-met').checked = !!settings?.met_reference_id;
+  $('#schedule-swap').checked = !!settings?.swap_low;
+  $('#schedule-low').value = settings?.swap_low || 'low';
   $('#schedule-count').value = fp.count;
   $('#schedule-rounds').value = fp.rounds;
   $('#schedule-parallel').value = fp.parallel;
@@ -122,7 +98,7 @@ function fillScheduleForm(group, groups) {
   copy.open = false;
 }
 
-function readScheduleForm(settings) {
+function readScheduleForm(settings, questions) {
   const fingerprint = $('#schedule-fp').checked ? {
     count: Number($('#schedule-count').value), rounds: Number($('#schedule-rounds').value),
     parallel: Number($('#schedule-parallel').value), strict: $('#schedule-strict').checked
@@ -131,28 +107,45 @@ function readScheduleForm(settings) {
     enabled: $('#schedule-enabled').checked, weekdays: checkedValues($('#schedule-days')), start: $('#schedule-start').value, end: $('#schedule-end').value,
     interval_minutes: Number($('#schedule-interval').value),
     retry_count: Number($('#schedule-retry-count').value), retry_delay_seconds: Number($('#schedule-retry-delay').value),
-    question_ids: [...$('#schedule-questions').querySelectorAll('input:checked')].map((input) => input.value),
-    settings: { models: settings.models, protocols: settings.protocols, fingerprint,
+    question_ids: questions.map((q) => q.id),
+    settings: { ...methodSettings('schedule-'), models: settings.models, protocols: settings.protocols, fingerprint,
       reasoning: $('#schedule-reasoning-label').hidden ? settings.reasoning : $('#schedule-reasoning').value,
       concurrency: Number($('#schedule-concurrency').value), timeout_seconds: Number($('#schedule-timeout').value), max_tokens: Number($('#schedule-max-tokens').value) }
   };
 }
 
-function updateScheduleEstimate(plan, accounts) {
-  const now = Date.now();
-  let total = 0;
-  for (const a of accounts) if (accountStatus(a, now) === 'active') total++;
+function updateScheduleEstimate(plan, questions, accounts, groups) {
+  const now = Date.now(), ref = plan.settings.met_reference_id;
+  const active = accounts.filter((a) => accountStatus(a, now) === 'active');
+  let total = active.length, invalidGroup = false, skipped = 0;
+  if (ref) {
+    const eligible = new Set();
+    for (const group of groups) {
+      const member = (a) => a.group_ids.includes(group.id);
+      const members = accounts.filter(member);
+      if (!members.some((a) => a.id === ref) || members.length < 2) invalidGroup = true;
+      const ready = active.filter(member);
+      if (ready.length < 2 || !ready.some((a) => a.id === ref)) skipped++;
+      else for (const a of ready) eligible.add(a.id);
+    }
+    total = eligible.size;
+  }
   const f = plan.settings.fingerprint;
   const { count, times } = schedulePreview(plan.start, plan.end, plan.interval_minutes);
-  const requests = count * total * ((f ? f.count * f.rounds : 0) + plan.question_ids.length);
+  const methods = methodEstimate(questions, plan.settings, accounts);
+  $('#schedule-method-note').textContent = methods.note;
+  $('#schedule-method-note').hidden = !!methods.issue || !methods.note;
+  const requests = count * total * methods.requests;
   const issue = !plan.weekdays.length ? '请至少选择一天' : !count ? '开始时间须早于结束时间，间隔为 1–1440 分钟' :
     !$('#schedule-retry-delay').validity.valid ? '首次等待时间应为 1–3600 秒的整数' :
-    plan.question_ids.length > 100 ? '每个计划最多选择 100 道题' :
-    !f && !plan.question_ids.length ? '请勾选指纹识别或至少一道题' : f && !$('#schedule-rounds').validity.valid ? '检测轮数应为 1–20 的整数' : '';
+    f && !$('#schedule-rounds').validity.valid ? '检测轮数应为 1–20 的整数' :
+    invalidGroup ? 'MET 每组都需要同一对照账户和至少一个待测账户' : methods.issue;
   $('#schedule-estimate').textContent = issue ||
-    `${plan.enabled ? '' : '启用后 · '}每个执行日 ${count} 轮 · 当前 ${total} 个可用账户 · 约 ${requests} 次请求${plan.retry_count ? '（不含重试）' : ''}`;
+    `${plan.enabled ? '' : '启用后 · '}每个执行日 ${count} 轮 · 当前 ${total} 个可用账户 · 约 ${requests} 次请求${plan.retry_count ? '（不含重试）' : ''}` +
+    (skipped ? `。MET 暂时无法配对，当前将跳过 ${skipped} 个分组` : '');
   $('#schedule-times').replaceChildren(...(issue ? [] : times.map((t) => el('span', {}, t))));
   $('#schedule-save').disabled = !!issue;
+  return issue;
 }
 
 function editSchedule(group, groups, suites) {
@@ -161,7 +154,9 @@ function editSchedule(group, groups, suites) {
   const settings = { models: { ...saved?.models }, protocols: { ...saved?.protocols }, reasoning: saved?.reasoning ?? 'max' };
   const selections = new Map(Object.entries(settings.models));
   fillScheduleForm(group, groups);
-  const missing = fillScheduleQuestions(suites, group.plan?.question_ids);
+  let dirtyPlan = false;
+  const missing = fillQuestions('schedule-', [...suites, ...(state.benchmarks || [])], group.plan?.question_ids, () => { dirtyPlan = run.disabled = true; update(); });
+  let reference = saved?.met_reference_id;
   if (missing.size) run.disabled = true;
   const selected = () => [group, ...checkedValues(extras).map((id) => groups.get(id))];
   let accounts;
@@ -169,6 +164,8 @@ function editSchedule(group, groups, suites) {
     const scope = selected().filter((g) => !g.disabled);
     const ids = new Set(scope.map((g) => g.id));
     accounts = state.accounts.filter((a) => !a.unsupported && a.group_ids.some((id) => ids.has(id)));
+    fillReferences('schedule-', accounts.filter((a) => scope.every((g) => a.group_ids.includes(g.id))), reference);
+    $('#schedule-reference').onchange = () => { reference = $('#schedule-reference').value; };
     const openAI = accounts.filter((a) => ['openai', 'openai_compatible'].includes(a.platform));
     const reasoning = $('#schedule-reasoning');
     $('#schedule-reasoning-label').hidden = !openAI.length;
@@ -177,6 +174,7 @@ function editSchedule(group, groups, suites) {
       const { levels } = fillReasoningLevels(reasoning, openAI, settings.models);
       if (levels.length) reasoning.prepend(el('option', { value: '' }, '上游默认'));
       reasoning.value = levels.includes(settings.reasoning) ? settings.reasoning : '';
+      update();
     });
     save.textContent = scope.length > 1 ? `保存到 ${scope.length} 个分组` : '保存设置';
   }
@@ -189,35 +187,54 @@ function editSchedule(group, groups, suites) {
     if (count !== 3) $('#schedule-strict').checked = false;
     const delay = $('#schedule-retry-delay');
     if (Number($('#schedule-retry-count').value) === 0 && !delay.validity.valid) delay.value = group.plan?.retry_delay_seconds ?? 60;
-    const plan = readScheduleForm(settings);
+    const questions = pickedQuestions('schedule-');
+    $('#schedule-only').disabled = !questions.length;
+    const plan = readScheduleForm(settings, questions);
+    if (plan.settings.fingerprint) $('#schedule-fp-summary').textContent = fingerprintSummary(plan.settings.fingerprint);
+    const status = $('#schedule-plan-state');
+    status.textContent = group.disabled ? '分组已停用' : !group.plan ? '尚未保存计划' :
+      (group.plan.enabled ? '已启用' : '已停用') + ' · 北京时间 ' + group.plan.start + ' – ' + group.plan.end;
+    if (dirtyPlan && !group.disabled) status.textContent += ' · 有未保存的修改';
+    status.className = 'plan-state ' + (group.disabled || dirtyPlan ? 'warn' : group.plan?.enabled ? 'good' : '');
     delay.disabled = plan.retry_count === 0;
     const waits = Array.from({ length: plan.retry_count }, (_, i) => plan.retry_delay_seconds * 2 ** i);
     $('#schedule-retry-hint').textContent = delay.disabled ? '定时检测失败后不自动重试。' : delay.validity.valid ?
       `定时检测失败后，依次等待 ${waits.join('、')} 秒再重试。` : '';
     $('#schedule-fp-options').hidden = $('#schedule-fp-options').disabled = !plan.settings.fingerprint;
     $('#schedule-question-count').textContent = `题库 · 已选 ${plan.question_ids.length} 题`;
-    const invalid = plan.question_ids.some((id) => missing.has(id));
+    const invalid = plan.question_ids.some((id) => missing.has(id)) ||
+      (!!saved?.met_reference_id && plan.settings.met_reference_id === 0);
     save.formNoValidate = !!group.disabled || invalid;
-    if (!save.formNoValidate) return updateScheduleEstimate(plan, accounts);
-    $('#schedule-estimate').textContent = group.disabled ? '主站分组不可用，仅可停用原计划' : '请移除失效题目后重新选题，也可单独停用原计划。';
+    if (!save.formNoValidate) {
+      const issue = updateScheduleEstimate(plan, questions, accounts, selected());
+      if (!issue) return;
+      run.disabled = true;
+      if (!group.plan?.enabled || plan.enabled || selected().length > 1) return;
+      save.formNoValidate = true;
+      save.disabled = false;
+      $('#schedule-estimate').textContent += '。本次仅停用原计划。';
+      return;
+    }
+    run.disabled = true;
+    $('#schedule-method-note').hidden = true;
+    $('#schedule-estimate').textContent = group.disabled ? '主站分组不可用，仅可停用原计划' : '请更新失效的题目或对照账户，也可单独停用原计划。';
     $('#schedule-times').replaceChildren();
     save.disabled = !group.disabled && (plan.enabled || selected().length > 1);
   }
 
   form.oninput = (event) => {
     if (event.target === $('#schedule-group')) return;
-    run.disabled = true;
+    dirtyPlan = run.disabled = true;
     if (extras.contains(event.target)) renderScope();
-    update();
+    else update();
   };
   renderScope();
-  update();
   form.onsubmit = guard(async (event) => {
     event.preventDefault();
     if (form.inert || save.disabled) return;
     const targets = selected();
     if (targets.length > 1 && !confirm(`将覆盖以下 ${targets.length} 个分组的计划和启用状态，确认保存？\n` + targets.map((g) => g.name).join('、'))) return;
-    const schedule = save.formNoValidate ? { ...group.plan, enabled: false } : readScheduleForm(settings);
+    const schedule = save.formNoValidate ? { ...group.plan, enabled: false } : readScheduleForm(settings, pickedQuestions('schedule-'));
     form.inert = true;
     try {
       await api('schedules', { method: 'PUT', body: JSON.stringify({ group_ids: targets.map((g) => g.id), schedule }) });

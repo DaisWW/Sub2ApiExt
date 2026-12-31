@@ -18,7 +18,9 @@ test('fingerprint defaults to three parallel requests and only adds optional tok
   fields['#fp-rounds'] = { value: html.match(/id="fp-rounds"[^>]+value="(\d+)"/)[1] };
   fields['#fp-parallel'] = { value: html.match(/id="fp-parallel">.*?selected>(\d)/)[1], options: [] };
   const $ = (id) => fields[id] ??= {};
-  const context = vm.createContext({ $, selectedAccounts: () => [], state: { selected: new Set([1]) } });
+  const context = vm.createContext({ $, selectedAccounts: () => [], savedSettings: {}, reasoningLabels: {}, state: { selected: new Set([1]) } });
+  $('#test-questions').querySelectorAll = () => [];
+  vm.runInContext(readFileSync(new URL('./web/methods.js', import.meta.url), 'utf8'), context);
   vm.runInContext(source.slice(source.indexOf('function fingerprintOptions('), source.indexOf('function isActiveRun(')), context);
   context.estimate();
   const options = context.fingerprintOptions();
@@ -206,4 +208,110 @@ test('sandbox fits changing artwork and controls without shrinking ordinary page
   bounds = { left: 0, top: 790, right: 20, bottom: 810, width: 20, height: 20 };
   events.layout();
   assert.equal(style.textContent, '');
+});
+
+test('account list renders status separately and keeps selections across filters', () => {
+  const nodes = new Map();
+  const el = (tag, attrs = {}, text = '') => ({
+    ...attrs, tag, text, value: '', children: [], append(...items) { this.children.push(...items); },
+    replaceChildren() { this.children = []; }, querySelectorAll() { return []; }
+  });
+  const $ = (id) => {
+    if (!nodes.has(id)) nodes.set(id, el('field'));
+    return nodes.get(id);
+  };
+  const account = { platform: 'openai', status: 'active', type: 'api_key', schedulable: true };
+  const state = { selected: new Set([2]), accounts: [
+    { ...account, id: 1, name: 'A' }, { ...account, id: 2, name: 'B', status: 'error' }
+  ] };
+  const context = vm.createContext({ $, el, state });
+  vm.runInContext(source.slice(source.indexOf('const platformLabels'), source.indexOf('let savedSettings')) +
+    source.slice(source.indexOf('function accountType('), source.indexOf('function selectionChanged(')) +
+    source.slice(source.indexOf('function selectedAccounts('), source.indexOf('function modelOptions(')), context);
+  context.renderAccounts();
+  const list = $('#accounts');
+  assert.equal(list.children[0]['data-platform'], 'openai');
+  assert.equal(list.children[0].children.at(-1).text, '正常');
+  assert.equal(list.children[1].children.at(-1).text, '错误');
+  $('#status-filter').value = 'active';
+  context.renderAccounts();
+  assert.equal(list.children.length, 1);
+  assert.match($('#selection-count').textContent, /筛选外还有 1/);
+  $('#selected-only').ariaPressed = 'true';
+  context.renderAccounts();
+  assert.equal(list.children[0].children[1].text, 'B');
+  assert.equal(list.children[0].children[0].checked, true);
+});
+
+test('cross-question review separates failed requests, fingerprint warnings and wrong primary answers', () => {
+  const context = vm.createContext({});
+  vm.runInContext(source.slice(source.indexOf('function executionState('), source.indexOf('async function showAcrossQuestions(')), context);
+  const { executionState, attentionReason } = context;
+  const wrong = { status: 'completed', correct: false };
+  assert.equal(executionState(wrong), 'completed');
+  assert.equal(executionState({ status: 'waiting_retry' }), 'queued');
+  assert.equal(attentionReason({ status: 'waiting_retry' }), '');
+  assert.equal(attentionReason({ status: 'interrupted' }), '失败或中断');
+  assert.equal(attentionReason(wrong, {}), '主测答错');
+  for (const trial of ['low', '2', '3']) assert.equal(attentionReason(wrong, { trial }), '');
+  assert.equal(attentionReason({ ...wrong, mark: 'review' }, { trial: 'low' }), '人工标记');
+  assert.equal(attentionReason({ status: 'completed', fingerprint: { verdict: 'match' } }), '');
+  assert.equal(attentionReason({ status: 'completed', fingerprint: { verdict: 'low' } }), '指纹待核');
+});
+
+test('reopening a run requests one report and recovers a deleted selection from the list', async () => {
+  const fields = {}, requests = [];
+  const $ = (id) => fields[id] ??= { replaceChildren() {}, append() {}, dataset: {} };
+  const run = { id: 'current', status: 'completed', settings: {}, suite: { questions: [] } };
+  const state = { tab: 'compose', runs: [run], selectedRuns: { history: run.id, compose: '' }, cache: new Map() };
+  const context = vm.createContext({ state, $, window: { scrollTo() {} }, document: { querySelectorAll: () => [] },
+    renderRunList() {}, updateRunSelection() {}, renderDetail() {}, labels: {}, notice: assert.fail,
+    api: async (path) => {
+      requests.push(path);
+      if (path.startsWith('runs/')) {
+        assert.equal(path, 'runs/current');
+        return { run };
+      }
+      return [run];
+    }
+  });
+  const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
+  vm.runInContext(part('function tab(', 'function fillSuites(') +
+    part('function isActiveRun(', 'function updateRunSelection(') +
+    part('async function selectRun(', 'function updateRetryAction('), context);
+  for (const selected of [run.id, 'deleted']) {
+    state.selectedRuns.history = selected;
+    requests.length = 0;
+    await context.tab('history');
+    assert.deepEqual(requests, ['runs?summary=1', 'runs/current']);
+    assert.equal(state.selectedRuns.history, run.id);
+  }
+  requests.length = 0;
+  await context.refreshRuns(true);
+  assert.deepEqual(requests, ['runs?active=1&summary=1']);
+});
+
+test('a pending library save blocks duplicate saves and always releases the editor', async () => {
+  const fields = {}, $ = (id) => fields[id] ??= {};
+  let release, writes = 0;
+  const context = vm.createContext({ $, state: { suite: { questions: [] } }, fillSuites() {}, renderQuestions() {}, dirty() {},
+    notice() {}, guard: (fn) => fn, api: async (_path, options) => {
+      if (!options) return [];
+      writes++;
+      return new Promise((resolve) => { release = resolve; });
+    }
+  });
+  const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
+  vm.runInContext(part('async function saveSuite(', 'function accountType(') +
+    part("$('#import-kind').onchange", "$('#test-questions').oninput"), context);
+  const pending = $('#save-suite').onclick();
+  $('#save-suite').onclick();
+  assert.equal(writes, 1);
+  assert.equal($('#library').inert, true);
+  release({ id: 'saved', questions: [] });
+  await pending;
+  assert.equal($('#library').inert, false);
+  context.api = async () => { throw new Error('failed'); };
+  await assert.rejects($('#save-suite').onclick(), /failed/);
+  assert.equal($('#library').inert, false);
 });
