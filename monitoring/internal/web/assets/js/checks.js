@@ -92,15 +92,39 @@ function attemptsDetail(item) {
 
 function reference({ previous }) {
   if (!previous) return '';
-  const fingerprint = previous.skipped || (previous.fingerprints || []).map(fingerprintLabel).join('、');
+  const fingerprint = previous.skipped || (previous.fingerprints || []).map((fp) => {
+    const { label, first } = fingerprintSummary(fp, previous.model);
+    return first ? label + ' · ' + first : label;
+  }).join('、');
   const questions = questionsOf(previous).map((q) => `${q.name} · ${statusLabel(q)}`).join('、');
   const label = [previous.model, fingerprint, questions].filter(Boolean).join(' · ');
   return `<small class="check-previous">上轮参考 · ${time(previous.at)} · ${esc(label || '暂无结果')}</small>`;
 }
 
-function fingerprintLabel(fp) {
-  if (fp.status !== 'completed') return statusLabel(fp);
-  return [retryLabel(fp), verdicts[fp.verdict] || '仅排名', fp.leader].filter(Boolean).join(' · ');
+function fingerprintSummary(fp, model) {
+  const tone = resultState(fp, fp.verdict === 'match');
+  if (fp.status !== 'completed') return { tone, label: statusLabel(fp), target: model };
+  const first = fp.leader;
+  // Older evaluators only identify the target through a match or the published top five.
+  const ranked = !fp.target_model && (fp.verdict === 'low' || fp.verdict === 'mismatch')
+    ? fp.ranking?.find((c) => c.name === model) : null;
+  const known = fp.target_model || (fp.verdict === 'match' && first) || ranked?.name;
+  const target = known || model;
+  const different = fp.verdict === 'mismatch' || (fp.verdict === 'low' && first && known && first !== known);
+  const label = [retryLabel(fp), different && fp.verdict === 'low' && verdicts.mismatch,
+    verdicts[fp.verdict] || '仅排名'].filter(Boolean).join(' · ');
+  const same = first && first === target && fp.verdict !== 'unknown';
+  const probability = same ? fp.probability : fp.target_probability ?? ranked?.probability;
+  return { tone: different ? 'mismatch' : tone, label, target, first, same, probability };
+}
+
+function fingerprintFacts(fp, model) {
+  const { tone, label, target, first, same, probability } = fingerprintSummary(fp, model);
+  const score = (name, value) => `<span>${esc(name || '—')}</span><b>${confidence(value)}</b>`;
+  return `${model && model !== target ? `<dt>请求模型</dt><dd>${esc(model)}</dd>` : ''}
+    <dt>目标模型</dt><dd class="check-score${same ? ' check-' + tone : ''}">${score(target, probability)}</dd>
+    ${first && !same ? `<dt>第一候选</dt><dd class="check-score check-${tone}">${score(first, fp.probability)}</dd>` : ''}
+    <dt>指纹识别</dt><dd class="check-${tone}">${esc(label)}</dd>`;
 }
 
 function canPreview(q) {
@@ -145,13 +169,17 @@ function resultBlock(a, summary) {
   if (a.skipped) return `<p class="check-note">已跳过 · ${esc(a.skipped)}</p>`;
   const { fpState, questionsState, matches, elapsed, questions } = summary;
   const fps = a.fingerprints || [];
-  const fingerprint = fps.length > 1 ? `${matches}/${fps.length} 轮匹配${retryNotes(fps)}`
-    : fps.length ? esc(fingerprintLabel(fps[0])) : '—';
+  let facts = `<dt>请求模型</dt><dd>${esc(a.model || '—')}</dd>`;
+  if (fps.length === 1) {
+    facts = fingerprintFacts(fps[0], a.model);
+  } else if (fps.length > 1) {
+    const different = fps.filter((fp) => fingerprintSummary(fp, a.model).tone === 'mismatch').length;
+    facts += `<dt>指纹识别</dt><dd class="check-${different ? 'mismatch' : fpState}">${matches}/${fps.length} 轮匹配${different ? ' · ' + different + ' 轮型号不同' : ''}${retryNotes(fps)}</dd>
+      <dt>置信度</dt><dd>详情中分轮查看</dd>`;
+  }
   return `<div class="check-body">
     <dl class="check-facts">
-      <dt>请求模型</dt><dd>${esc(a.model || '—')}</dd>
-      <dt>指纹识别</dt><dd class="check-${fpState || 'skipped'}">${fingerprint}</dd>
-      <dt>库内置信度</dt><dd>${fps.length > 1 ? '分轮查看' : confidence(fps[0]?.probability)}</dd>
+      ${facts}
       <dt>累计耗时</dt><dd>${elapsed ? formatMs(elapsed) : '—'}</dd>
     </dl>
     ${questions.length ? `<div class="check-question check-${questionsState}">${questionSummary(summary)}</div>` : ''}
@@ -175,8 +203,8 @@ function detail(a) {
       <b>${c.probability == null ? '排名分 ' + Number(c.score).toFixed(2) : confidence(c.probability)}</b></li>`).join('');
     return `<article class="chart-panel">
       <p class="eyebrow">指纹识别 · 第 ${i + 1} 轮</p>
-      <strong>${esc(fingerprintLabel(f))}</strong>
-      <p>库内置信度 ${confidence(f.probability)}${f.samples ? ` · 有效样本 ${esc(f.used_outputs ?? 0)}/${esc(f.samples)}` : ''}</p>
+      <dl class="check-facts">${fingerprintFacts(f, a.model)}</dl>
+      ${f.samples ? `<small>有效样本 ${esc(f.used_outputs ?? 0)}/${esc(f.samples)}</small>` : ''}
       ${attemptsDetail(f)}
       ${ranking ? `<ol>${ranking}</ol>` : ''}${esc(marks[f.mark])}
     </article>`;
@@ -408,7 +436,7 @@ function historyConfidence(history) {
     }
   }
   return `<div class="check-confidence">
-    <span>库内置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
+    <span>第一候选置信度 &gt; ${confidenceThreshold * 100}% 的占比 <strong>${total ? confidence(passed / total) : '—'}</strong></span>
     <span class="check-complete">通过 ${passed} 次</span>
     <span class="check-review">未通过 ${total - passed} 次</span>
   </div>`;

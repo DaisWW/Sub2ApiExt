@@ -241,6 +241,34 @@ func TestScheduleAdminAndDispatch(t *testing.T) {
 	}
 }
 
+func TestCheckFingerprintTarget(t *testing.T) {
+	const data = `{"leader":"first","verdict":"low","reference_model":"alias",
+		"analysis":{"probability":0.62,"results":[{"model":"first","probability":0.62},
+		{"model":"requested"},{"model":"third"},{"model":"fourth"},{"model":"fifth"},
+		{"model":"alias","probability":0}]}}`
+	var r checkResult
+	r.Status = "completed"
+	if err := r.readFingerprint([]byte(data), "requested"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Verdict != "low" || len(r.Ranking) != 5 || r.Ranking[4].Name != "fifth" ||
+		r.TargetModel != "alias" || r.TargetProbability == nil || *r.TargetProbability != 0 {
+		t.Fatalf("target outside top five: %+v", r)
+	}
+	for _, input := range []string{
+		`{"verdict":"unknown","analysis":{"probability":0.9,"results":[{"model":"other","probability":0.9}]}}`,
+		`{"verdict":"low","analysis":{"probability":0.6,"results":[{"model":"requested","score":1}]}}`,
+		`{"analysis":{"results":[{"model":"requested","score":1}]}}`,
+		`{"verdict":"abnormal","analysis":{"probability":0.9,"results":[{"model":"requested","probability":0.9}]}}`,
+	} {
+		var result checkResult
+		result.Status = "completed"
+		if err := result.readFingerprint([]byte(input), "requested"); err != nil || result.TargetProbability != nil {
+			t.Fatalf("unexpected target probability for %s: %+v %v", input, result, err)
+		}
+	}
+}
+
 func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	s, request := scheduleFixture(t)
 	ctx := context.Background()
@@ -257,7 +285,7 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 	db := s.store.db
 	if _, err := db.ExecContext(ctx, `UPDATE results SET status='completed',data='{"html":"<svg>private-manual</svg>","answer":"private-answer"}';
         UPDATE results SET data='{"html":"<svg>public-pelican</svg>","answer":"private-answer","error":"private-error"}' WHERE run_id IN (SELECT run_id FROM check_items WHERE position>0);
-        UPDATE results SET data='{"fingerprint":{"leader":"candidate","verdict":"match","samples":[{"text":"private-sample"}],"analysis":{"probability":0.92,"used_outputs":1,"results":[{"model":"candidate","score":1}]}}}' WHERE run_id IN (SELECT run_id FROM check_items WHERE position=0);
+        UPDATE results SET data='{"model":"mapped","fingerprint":{"leader":"candidate","verdict":"low","samples":[{"text":"private-sample"}],"analysis":{"probability":0.6361,"used_outputs":1,"results":[{"model":"candidate","probability":0.6361},{"model":"mapped","probability":0.2813}]}}}' WHERE run_id IN (SELECT run_id FROM check_items WHERE position=0);
         UPDATE runs SET status='completed'`); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +302,7 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 		len(queued[1].Questions) != 0 || len(queued[1].Fingerprints) != 0 {
 		t.Fatalf("queued and skipped projections: %+v", queued)
 	}
-	if prev := queued[0].Previous; prev == nil || !prev.At.Equal(at) || len(prev.Questions) != 1 || prev.Questions[0].Preview == 0 || len(prev.Fingerprints) != 1 || prev.Fingerprints[0].Verdict != "match" || queued[1].Previous != nil {
+	if prev := queued[0].Previous; prev == nil || !prev.At.Equal(at) || len(prev.Questions) != 1 || prev.Questions[0].Preview == 0 || len(prev.Fingerprints) != 1 || prev.Fingerprints[0].Verdict != "low" || prev.Fingerprints[0].TargetModel != "mapped" || queued[1].Previous != nil {
 		t.Fatalf("missing or misplaced previous check: %+v", prev)
 	}
 	w := request("GET", "/internal/checks?date=2026-01-02&group_id=1", "", nil)
@@ -296,8 +324,12 @@ func TestCheckHistoryAndPreviewBoundary(t *testing.T) {
 		t.Fatal(rounds)
 	}
 	a := rounds[1].Accounts[0]
-	if len(a.Questions) != 1 || a.Questions[0].Preview == 0 || len(a.Fingerprints) != 1 || len(a.Fingerprints[0].Ranking) != 1 || *a.Fingerprints[0].Probability != .92 {
+	if len(a.Questions) != 1 || a.Questions[0].Preview == 0 || len(a.Fingerprints) != 1 || len(a.Fingerprints[0].Ranking) != 2 {
 		t.Fatal(a)
+	}
+	fp := a.Fingerprints[0]
+	if fp.Probability == nil || *fp.Probability != .6361 || fp.TargetModel != "mapped" || fp.TargetProbability == nil || *fp.TargetProbability != .2813 {
+		t.Fatalf("first and target probabilities: %+v", fp)
 	}
 	preview := func(id int64) *httptest.ResponseRecorder {
 		return request("GET", fmt.Sprintf("/internal/checks/preview/%d", id), "", nil)

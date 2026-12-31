@@ -414,6 +414,7 @@ td { color: var(--soft); }
 .check-facts { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 13px 12px; line-height: 1.5; }
 .check-facts dt { color: var(--muted); font-size: 12px; }
 .check-facts dd { margin: 0; }
+.check-score { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0 8px; max-width: 260px; font-variant-numeric: tabular-nums; }
 .check-question { min-width: 0; line-height: 1.5; }
 .check-question .check-link { white-space: normal; overflow-wrap: anywhere; text-align: left; }
 @container (max-width: 440px) {
@@ -425,7 +426,7 @@ td { color: var(--soft); }
 .check-link[aria-pressed=true], .check-complete { color: var(--mint); }
 .check-active { color: var(--blue); }
 .check-review { color: var(--amber); }
-.check-failed { color: var(--red); }
+.check-failed, .check-mismatch { color: var(--red); }
 #checkDialog:has(.check-detail) { height: auto; }
 #checkDialog .icon-button { flex-shrink: 0; }
 #checkTitle, #checkTime, #checkContent { overflow-wrap: anywhere; }
@@ -441,7 +442,7 @@ td { color: var(--soft); }
 .check-detail strong + p { margin: 10px 0; }
 .check-detail ol { padding-left: 18px; }
 .check-detail li { padding: 8px 0; border-bottom: 1px solid var(--line); }
-.check-detail b { float: right; color: var(--mint); font-variant-numeric: tabular-nums; }
+.check-detail li b { float: right; font-variant-numeric: tabular-nums; }
 .check-results .check-link + .check-link { margin-left: 8px; }
 .check-previous { display: block; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .check-attempts { margin: 8px 0; color: var(--soft); line-height: 1.6; }

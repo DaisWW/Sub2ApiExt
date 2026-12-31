@@ -60,12 +60,14 @@ type questionResult struct {
 }
 type checkResult struct {
 	checkProgress
-	Verdict     string           `json:"verdict,omitempty"`
-	Leader      string           `json:"leader,omitempty"`
-	Probability *float64         `json:"probability,omitempty"`
-	Used        int              `json:"used_outputs"`
-	Samples     int              `json:"samples,omitempty"`
-	Ranking     []checkCandidate `json:"ranking,omitempty"`
+	Verdict           string           `json:"verdict,omitempty"`
+	Leader            string           `json:"leader,omitempty"`
+	Probability       *float64         `json:"probability,omitempty"`
+	TargetModel       string           `json:"target_model,omitempty"`
+	TargetProbability *float64         `json:"target_probability,omitempty"`
+	Used              int              `json:"used_outputs"`
+	Samples           int              `json:"samples,omitempty"`
+	Ranking           []checkCandidate `json:"ranking,omitempty"`
 }
 type checkCandidate struct {
 	Name        string   `json:"name"`
@@ -157,6 +159,7 @@ func (s *Store) checkGroups(ctx context.Context, f checkFilter) ([]checkGroup, e
         CASE WHEN i.format='html' AND x.status='completed' AND length(json_extract(x.data,'$.html'))>0 THEN x.id ELSE 0 END,
         CASE WHEN i.format IN ('text','json') THEN COALESCE(length(json_extract(x.data,'$.answer')),0) ELSE 0 END,
         CASE WHEN i.format='json' AND x.status='completed' THEN COALESCE(json_valid(json_extract(x.data,'$.answer')),0) END,
+        CASE WHEN i.position=0 THEN COALESCE(NULLIF(json_extract(x.data,'$.model'),''),m.model) ELSE '' END,
         CASE WHEN i.position=0 THEN COALESCE(json_array_length(x.data,'$.fingerprint.samples'),0) ELSE 0 END,
         CASE WHEN i.position=0 THEN COALESCE(json_remove(json_extract(x.data,'$.fingerprint'),'$.samples'),'{}') END
         FROM plans p LEFT JOIN check_rounds c ON c.group_id=p.group_id AND `+filter+`
@@ -182,13 +185,13 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 		var plan, fp, attempts []byte
 		var previousAt, retryAt int64
 		var groupID, id, at int64
-		var name string
+		var name, requested string
 		var manual, missing bool
 		var question questionResult
 		var member checkAccount
 		var result checkResult
 		if err := rows.Scan(&groupID, &name, &plan, &missing, &id, &at, &manual, &member.ID, &member.Name, &member.Model, &member.Skipped, &previousAt, &attempts, &retryAt,
-			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Preview, &question.Characters, &question.JSONValid, &result.Samples, &fp); err != nil {
+			&result.Status, &result.Mark, &result.Duration, &question.Name, &question.Format, &question.Preview, &question.Characters, &question.JSONValid, &requested, &result.Samples, &fp); err != nil {
 			return nil, err
 		}
 		if g == nil || g.ID != groupID {
@@ -237,7 +240,7 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 			result.NextRetry = &at
 		}
 		if fp != nil {
-			if err := result.readFingerprint(fp); err != nil {
+			if err := result.readFingerprint(fp, requested); err != nil {
 				return nil, err
 			}
 			target.Fingerprints = append(target.Fingerprints, result)
@@ -249,16 +252,31 @@ func readCheckGroups(rows *sql.Rows) ([]checkGroup, error) {
 	return groups, rows.Err()
 }
 
-func (r *checkResult) readFingerprint(data []byte) error {
+func (r *checkResult) readFingerprint(data []byte, requested string) error {
 	var report FingerprintResult
 	if err := json.Unmarshal(data, &report); err != nil {
 		return err
 	}
 	r.Verdict, r.Leader = report.Verdict, report.Leader
-	if a := report.Analysis; a != nil && report.Verdict != "abnormal" {
-		r.Used, r.Probability = a.UsedOutputs, a.Probability
-		for _, c := range a.Results[:min(len(a.Results), 5)] {
-			r.Ranking = append(r.Ranking, checkCandidate{Name: c.Model, Probability: c.Probability, Score: c.Score})
+	a := report.Analysis
+	if a == nil || r.Verdict == "abnormal" {
+		return nil
+	}
+	r.Used, r.Probability = a.UsedOutputs, a.Probability
+	for _, c := range a.Results[:min(len(a.Results), 5)] {
+		r.Ranking = append(r.Ranking, checkCandidate{Name: c.Model, Probability: c.Probability, Score: c.Score})
+	}
+	if r.Status != "completed" || a.Probability == nil || r.Verdict == "unknown" {
+		return nil
+	}
+	// The mapped request may have a library alias and rank below the public top five.
+	if report.ReferenceModel != "" {
+		requested = report.ReferenceModel
+	}
+	for i := range a.Results {
+		if c := &a.Results[i]; c.Model == requested {
+			r.TargetModel, r.TargetProbability = c.Model, c.Probability
+			break
 		}
 	}
 	return nil

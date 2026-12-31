@@ -78,6 +78,62 @@ test('checks display group totals, multi-round results and per-account status fi
   assert.match(list.innerHTML, /没有符合筛选条件/);
 });
 
+test('model differences are red even at low confidence, without changing review or failure counts', async () => {
+  const low = { ...fp, verdict: 'low', leader: 'first', probability: 0.6361, target_model: 'target', target_probability: 0.2813 };
+  const members = [
+    low,
+    { ...low, target_model: 'first', target_probability: 0.6361 },
+    { ...low, verdict: 'mismatch', probability: 0.99, target_probability: 0 },
+    { ...low, verdict: 'unknown', target_model: undefined, target_probability: undefined, ranking: [{ name: 'target', probability: 0.1 }] },
+    { ...low, target_model: undefined, target_probability: undefined, ranking: [{ name: 'target', probability: 0.2813 }] },
+    { ...low, target_model: undefined, target_probability: undefined },
+    { status: 'completed', verdict: 'low', leader: 'target', probability: 0.6 }
+  ].map((f, i) => ({ account_id: i + 1, model: 'target', fingerprints: [f] }));
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [{ at, accounts: members }] }] }));
+  await panel.load();
+  element('#checkStatus').value = 'review';
+  element('#checkStatus').trigger('change');
+  assert.match(list.innerHTML, /待复核 7/);
+  assert.doesNotMatch(list.innerHTML, /失败 1|check-failed/);
+  const [, mismatch, alias, high, unknown, legacy, missing, same] = list.innerHTML.split('<li data-account=');
+  for (const card of [mismatch, legacy]) {
+    assert.match(card, /目标模型.*target<\/span><b>28\.13%/);
+    assert.match(card, /第一候选.*check-mismatch.*first<\/span><b>63\.61%/);
+    assert.match(card, /check-mismatch">型号不同 · 低置信度/);
+  }
+  assert.match(alias, /目标模型.*check-review.*first<\/span><b>63\.61%/);
+  assert.match(alias, /check-review">低置信度/);
+  assert.doesNotMatch(alias, /第一候选|型号不同/);
+  assert.match(high, /目标模型.*<b>0\.00%/);
+  assert.match(high, /check-mismatch">型号不同<\/dd>/);
+  assert.match(unknown, /目标模型.*<b>—/);
+  assert.match(unknown, /check-review">库内未收录/);
+  assert.match(missing, /目标模型.*<b>—/);
+  assert.doesNotMatch(missing, /型号不同/);
+  assert.match(same, /目标模型.*check-review.*target<\/span><b>60\.00%/);
+  assert.doesNotMatch(same, /第一候选|型号不同/);
+});
+
+test('history cards and round details use each fingerprint target', async () => {
+  const other = { ...fp, verdict: 'low', target_model: '<alias>', target_probability: 0.2813, probability: 0.6361 };
+  const account = { ...accounts[0], fingerprints: [fp, other] };
+  const { panel, list, element } = setup(() => ({ groups: [{ ...group, rounds: [
+    { at, accounts: [account] }, { at, accounts: [{ ...account, fingerprints: [other] }] }
+  ] }] }));
+  await panel.load();
+  assert.match(list.innerHTML, /check-mismatch">1\/2 轮匹配 · 1 轮型号不同/);
+  await list.trigger('click', selectRow('history'));
+  const content = element('#checkContent');
+  const [history] = content.children;
+  clickHistory(history, '0', 'detail');
+  for (const source of [history.innerHTML, content.innerHTML]) {
+    assert.match(source, /目标模型.*&lt;alias&gt;.*28\.13%/);
+    assert.match(source, /第一候选.*Model &lt;x&gt;.*63\.61%/);
+    assert.match(source, /check-mismatch">型号不同 · 低置信度/);
+    assert.doesNotMatch(source, /<alias>|<x>/);
+  }
+});
+
 test('only visible thumbnails run and use the same isolated preview as the full view', async () => {
   const { panel, list, events } = setup(() => ({ groups: [group] }));
   let frame;
@@ -377,10 +433,11 @@ test('history repeats the model and question per round and distinguishes ranking
   const source = history.innerHTML;
   assert.match(element('#checkTime').textContent, /最近 5 次/);
   assert.equal(source.match(/<li data-index=/g).length, 5);
-  assert.equal(source.match(/<dd>Model &lt;x&gt;<\/dd>/g).length, 4);
+  assert.equal(source.match(/<dt>(目标模型|请求模型)<\/dt>/g).length, 4);
   assert.equal(source.match(/>风车 &lt;svg&gt;</g).length, 4);
-  assert.match(source, /check-complete">匹配 · Model &lt;x&gt;<\/dd>\s*<dt>库内置信度<\/dt><dd>80\.00%/);
-  assert.match(source, /check-review">仅排名<\/dd>\s*<dt>库内置信度<\/dt><dd>—/);
+  assert.match(source, /check-score check-complete">.*Model &lt;x&gt;.*80\.00%/);
+  assert.match(source, /check-complete">匹配<\/dd>/);
+  assert.match(source, /目标模型.*<b>—<\/b><\/dd>\s*<dt>指纹识别<\/dt><dd class="check-review">仅排名/);
   assert.match(source, /check-review">风车 &lt;svg&gt;<br>无预览/);
   assert.match(source, /check-active">等待重试/);
   assert.match(source, /check-active">风车 &lt;svg&gt;<br>执行中/);
@@ -416,7 +473,7 @@ test('history counts completed fingerprint scores strictly above 75% independent
   await panel.load();
   await list.trigger('click', selectRow('history'));
   const source = element('#checkContent').children[0].innerHTML;
-  assert.match(source, /库内置信度 &gt; 75% 的占比 <strong>42\.86%<\/strong>/);
+  assert.match(source, /第一候选置信度 &gt; 75% 的占比 <strong>42\.86%<\/strong>/);
   assert.match(source, />通过 3 次</);
   assert.match(source, />未通过 4 次</);
 });
