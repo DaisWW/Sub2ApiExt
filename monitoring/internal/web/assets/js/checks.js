@@ -26,11 +26,22 @@ function mergeState(left, right) {
   return 'review';
 }
 
-function accountSummary({ fingerprints = [], pelican, skipped }) {
+function questionsOf(account) {
+  return account.questions ?? (account.pelican ? [{ ...account.pelican, name: 'HTML 题目', format: 'html' }] : []);
+}
+
+function questionState(q) {
+  const usable = q.format === 'html' ? q.preview_id : q.characters > 0 && (q.format === 'text' || q.json_valid);
+  return resultState(q, usable);
+}
+
+function accountSummary(account) {
+  const { fingerprints = [], skipped } = account;
+  const questions = questionsOf(account);
   let fpState;
   let matches = 0;
   let allMatched = fingerprints.length > 0;
-  let elapsed = pelican?.duration_ms || 0;
+  let elapsed = 0;
   for (const f of fingerprints) {
     const match = f.verdict === 'match';
     fpState = mergeState(fpState, resultState(f, match));
@@ -38,9 +49,15 @@ function accountSummary({ fingerprints = [], pelican, skipped }) {
     if (match) matches++;
     if (!match || f.status !== 'completed') allMatched = false;
   }
-  const pelicanState = pelican && resultState(pelican, pelican.preview_id);
-  const state = skipped ? 'skipped' : mergeState(fpState, pelicanState) || 'skipped';
-  return { state, fpState, pelicanState, matches, allMatched, elapsed };
+  let questionsState;
+  let completed = 0;
+  for (const q of questions) {
+    questionsState = mergeState(questionsState, questionState(q));
+    elapsed += q.duration_ms || 0;
+    if (q.status === 'completed') completed++;
+  }
+  const state = skipped ? 'skipped' : mergeState(fpState, questionsState) || 'skipped';
+  return { state, fpState, questionsState, questions, completed, matches, allMatched, elapsed };
 }
 
 function fingerprintLabel(fp) {
@@ -48,13 +65,22 @@ function fingerprintLabel(fp) {
   return [verdicts[fp.verdict] || '仅排名', fp.leader].filter(Boolean).join(' · ');
 }
 
-function pelicanLabel(p) {
-  if (!p) return '—';
-  const label = p.preview_id ? '<button class="check-link" data-action="preview">查看预览</button>' : p.status === 'completed' ? '已完成 · 无预览' : esc(statuses[p.status] || '未完成');
-  return label + (p.mark ? `<small>${esc(marks[p.mark])}</small>` : '');
+function questionResult(q, index) {
+  let label = esc(statuses[q.status] || '未完成');
+  if (q.status === 'completed') {
+    if (q.format === 'html') {
+      label = q.preview_id ? `<button class="check-link" data-action="preview" data-index="${index}">查看预览</button>` : '无预览';
+    } else {
+      label = q.characters ? `${esc(q.characters)} 字符` : '无正文 · 0 字符';
+      if (q.format === 'json') label += q.json_valid ? ' · JSON 可解析' : ' · JSON 无法解析';
+    }
+  }
+  return label + (q.mark ? `<small>${esc(marks[q.mark])}</small>` : '');
 }
 
-function accountRow(a, { fpState, pelicanState, matches, elapsed }) {
+function accountRow(a, { fpState, questionsState, questions, completed, matches, elapsed }) {
+  const result = questions.length > 1 ? `已完成 ${completed}/${questions.length} 题`
+    : questions.length ? `${esc(questions[0].name)}<br>${questionResult(questions[0], 0)}` : '—';
   const fps = a.fingerprints || [];
   const fingerprint = fps.length > 1 ? `${matches}/${fps.length} 轮匹配`
     : fps.length ? esc(fingerprintLabel(fps[0])) : '—';
@@ -63,7 +89,7 @@ function accountRow(a, { fpState, pelicanState, matches, elapsed }) {
     ${a.skipped ? `<td colspan="4" class="muted">已跳过 · ${esc(a.skipped)}</td>` : `
     <td class="check-${fpState || 'skipped'}">${fingerprint}</td>
     <td>${fps.length > 1 ? '分轮查看' : confidence(fps[0]?.probability)}</td>
-    <td class="check-${pelicanState || 'skipped'}">${pelicanLabel(a.pelican)}</td>
+    <td class="check-${questionsState || 'skipped'}">${result}</td>
     <td>${elapsed ? formatMs(elapsed) : '—'}</td>
     `}
     <td><button class="check-link" data-action="detail">详情</button></td>
@@ -82,9 +108,11 @@ function detail(a) {
       ${ranking ? `<ol>${ranking}</ol>` : ''}${esc(marks[f.mark])}
     </article>`;
   });
-  if (a.pelican) rounds.push(`<article class="chart-panel">
-    <p class="eyebrow">鹈鹕检测</p><strong>${esc(statuses[a.pelican.status])} · ${formatMs(a.pelican.duration_ms)}</strong>
-    <p>${a.pelican.preview_id ? pelicanLabel(a.pelican) : [a.pelican.status === 'completed' ? '无预览，请复核回答' : '', esc(marks[a.pelican.mark])].filter(Boolean).join(' · ')}</p></article>`);
+  questionsOf(a).forEach((q, i) => rounds.push(`<article class="chart-panel">
+    <p class="eyebrow">第 ${i + 1} 题 · ${esc(statuses[q.status])} · ${formatMs(q.duration_ms)}</p>
+    <strong>${esc(q.name)}</strong>
+    <p class="check-${questionState(q)}">${questionResult(q, i)}</p>
+  </article>`));
   return `<div class="check-detail">${rounds.join('')}</div>`;
 }
 
@@ -92,14 +120,14 @@ function renderGroup(g, round, open, model, status) {
   const all = round?.accounts || [];
   const rows = [];
   const counts = { active: 0, review: 0, failed: 0, skipped: 0, complete: 0 };
-  let fingerprints = 0, matched = 0, pelicans = 0, completed = 0;
+  let fingerprints = 0, matched = 0, questions = 0, completed = 0;
   for (const a of all) {
     const summary = accountSummary(a);
     counts[summary.state]++;
     if (summary.fpState) fingerprints++;
     if (summary.allMatched) matched++;
-    if (a.pelican) pelicans++;
-    if (a.pelican?.status === 'completed') completed++;
+    questions += summary.questions.length;
+    completed += summary.completed;
     if ((!model || model === a.model) && (!status || status === summary.state)) rows.push(accountRow(a, summary));
   }
   const { review, failed, skipped } = counts;
@@ -109,10 +137,11 @@ function renderGroup(g, round, open, model, status) {
   return `<details class="check-group" data-group="${esc(g.group_id)}"${open ? ' open' : ''}>
     <summary><span><strong>${esc(g.name)}</strong><small>${plan}</small></span>
       <span class="check-stats">
+        ${g.question_error ? `<b class="check-failed">${esc(g.question_error)}</b>` : ''}
         ${round ? `<span>${time(round.at)}${round.manual ? ' · 手动' : ''}</span>` : '暂无记录'}
         ${all.length ? `<b>已结束 ${done}/${all.length}</b>` : ''}
         ${fingerprints ? `<span>指纹匹配 ${matched}/${fingerprints}</span>` : ''}
-        ${pelicans ? `<span>鹈鹕完成 ${completed}/${pelicans}</span>` : ''}
+        ${questions ? `<span>题目完成 ${completed}/${questions}</span>` : ''}
         ${review ? `<b class="check-review">待复核 ${review}</b>` : ''}
         ${failed ? `<b class="check-failed">失败 ${failed}</b>` : ''}
         ${skipped ? `<span>跳过 ${skipped}</span>` : ''}
@@ -123,7 +152,7 @@ function renderGroup(g, round, open, model, status) {
       ${g.rounds?.length > 1 ? `<label>检测批次 <select>${rounds}</select></label>` : ''}
     </div>
     ${rows.length ? `<div class="check-table"><table>
-      <thead><tr><th>账户</th><th>请求模型</th><th>指纹识别</th><th>库内置信度</th><th>鹈鹕检测</th><th>累计耗时</th><th>操作</th></tr></thead>
+      <thead><tr><th>账户</th><th>请求模型</th><th>指纹识别</th><th>库内置信度</th><th>题库检测</th><th>累计耗时</th><th>操作</th></tr></thead>
       <tbody>${rows.join('')}</tbody></table></div>`
     : `<p class="check-note">${all.length ? '没有符合筛选条件的账户' : round ? '本轮没有可检测的账户' : '当前没有检测记录'}</p>`}
   </details>`;
@@ -163,7 +192,7 @@ export class ChecksPanel {
       const group = this.#groups.find((g) => String(g.group_id) === target.closest('details').dataset.group);
       const round = this.#round(group);
       const account = round.accounts.find((a) => String(a.account_id) === target.closest('tr').dataset.account);
-      if (target.dataset.action === 'preview') showPreview(round.at, account);
+      if (target.dataset.action === 'preview') showPreview(group.group_id, round.at, account, target.dataset.index);
       else showDetail(group.group_id, round.at, account);
     });
     $('#closeCheck').addEventListener('click', () => $('#checkDialog').close());
@@ -229,22 +258,27 @@ function openDialog(at, a, title) {
   return $('#checkContent');
 }
 
-function showPreview(at, a) {
-  const content = openDialog(at, a, '鹈鹕预览');
+function showPreview(groupID, at, a, index) {
+  const q = questionsOf(a)[index];
+  const content = openDialog(at, a, q.name + ' · 预览');
+  const back = document.createElement('button');
+  back.className = 'check-link';
+  back.textContent = '返回账户详情';
+  back.onclick = () => showDetail(groupID, at, a);
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.referrerPolicy = 'no-referrer';
   frame.title = $('#checkTitle').textContent;
-  frame.src = endpoint + '/preview/' + Number(a.pelican.preview_id);
+  frame.src = endpoint + '/preview/' + Number(q.preview_id);
   content.onclick = null;
-  content.replaceChildren(frame);
+  content.replaceChildren(back, frame);
 }
 
 function showDetail(groupID, at, a) {
   const content = openDialog(at, a, '账户详情');
   content.innerHTML = detail(a) + '<button class="check-link" data-action="history">查看该账户最近 20 次检测</button>';
   content.onclick = ({ target }) => {
-    if (target.dataset.action === 'preview') showPreview(at, a);
+    if (target.dataset.action === 'preview') showPreview(groupID, at, a, target.dataset.index);
     if (target.dataset.action === 'history') return showHistory(target, groupID, a.account_id);
   };
 }
@@ -260,9 +294,10 @@ async function showHistory(target, groupID, accountID) {
     list.innerHTML = '<h3>最近检测</h3>' + history.map((r, index) => {
       const item = r.accounts[0];
       const label = item.skipped || (item.fingerprints || []).map(fingerprintLabel).join('、') || '—';
+      const questions = questionsOf(item).map((q) => `${q.name} · ${statuses[q.status] || '未完成'}`);
       return `<button class="check-link" data-index="${index}"><span>${time(r.at)}</span>
         <span>${esc(item.model)}</span><span>${esc(label)}</span>
-        <span>鹈鹕 · ${esc(statuses[item.pelican?.status] || '—')}</span></button>`;
+        <span>${esc(questions.join('、') || '—')}</span></button>`;
     }).join('');
     list.onclick = (event) => {
       const row = event.target.closest('button');
