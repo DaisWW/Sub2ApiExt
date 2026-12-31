@@ -4,11 +4,13 @@ import { ChecksPanel } from './assets/js/checks.js';
 
 function setup(fetchChecks) {
   const nodes = new Map();
+  const events = new Map();
   const element = (id) => {
     if (!nodes.has(id)) {
       const events = new Map();
       nodes.set(id, {
         value: '', innerHTML: '', textContent: '', open: false,
+        querySelectorAll() { return []; },
         setAttribute(name, value) { this[name] = value; },
         addEventListener(type, listener) { events.set(type, listener); },
         trigger(type, target = this) { return events.get(type)({ target }); },
@@ -25,9 +27,16 @@ function setup(fetchChecks) {
     return nodes.get(id);
   };
   globalThis.Option = class { constructor(text, value) { Object.assign(this, { text, value }); } };
-  globalThis.document = { querySelector: element, createElement: (tag) => element(Symbol(tag)) };
+  globalThis.IntersectionObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(node) { node.notify = (isIntersecting) => this.callback([{ target: node, isIntersecting }]); }
+    disconnect() {}
+    takeRecords() { return []; }
+  };
+  globalThis.document = { querySelector: element, createElement: (tag) => element(Symbol(tag)),
+    querySelectorAll() { return []; }, addEventListener(type, listener) { events.set(type, listener); } };
   globalThis.fetch = async (url) => ({ ok: true, json: () => fetchChecks(url) });
-  return { panel: new ChecksPanel(), element, list: element('#checkList') };
+  return { panel: new ChecksPanel(), element, list: element('#checkList'), events };
 }
 
 const at = '2026-12-30T00:00:00Z';
@@ -69,7 +78,37 @@ test('checks display group totals, multi-round results and per-account status fi
   assert.match(list.innerHTML, /没有符合筛选条件/);
 });
 
-test('account details escape ranking names, preview is opt-in and removed on close', async () => {
+test('only visible thumbnails run and use the same isolated preview as the full view', async () => {
+  const { panel, list, events } = setup(() => ({ groups: [group] }));
+  let frame;
+  const thumb = {
+    dataset: { preview: '61' },
+    querySelector: () => frame,
+    prepend(node) { frame = node; frame.remove = () => { frame = null; }; }
+  };
+  list.querySelectorAll = () => [thumb];
+  document.querySelectorAll = () => frame ? [frame] : [];
+  await panel.load();
+  assert.equal(frame, undefined);
+  assert.deepEqual([...list.innerHTML.matchAll(/data-preview="(\d+)"/g)].map((m) => m[1]), ['61']);
+  thumb.notify(true);
+  assert.equal(frame.src, '/api/v1/monitor/checks/preview/61');
+  assert.equal(frame.sandbox, 'allow-scripts');
+  assert.equal(frame.referrerPolicy, 'no-referrer');
+  assert.equal(frame.inert, true);
+  assert.equal(frame.tabIndex, -1);
+  const first = frame;
+  thumb.notify(true);
+  assert.equal(frame, first);
+  thumb.notify(false);
+  assert.equal(frame, null);
+  thumb.notify(true);
+  document.hidden = true;
+  events.get('visibilitychange')();
+  assert.equal(frame, null);
+});
+
+test('account details escape ranking names, full preview is opt-in and removed on close', async () => {
   const { panel, element, list } = setup(() => ({ groups: [group] }));
   await panel.load();
   list.trigger('click', selectRow('detail'));
@@ -149,7 +188,7 @@ test('mixed states keep per-check colors and totals independent of filters and m
     assert.match(list.innerHTML, /题目完成 1\/4/);
     if (status === 'review') {
       assert.match(list.innerHTML, /class="check-review">匹配/);
-      assert.match(list.innerHTML, /class="check-complete">风车 &lt;svg&gt;<br><button/);
+      assert.match(list.innerHTML, /class="check-question check-complete">风车 &lt;svg&gt;<br><div class="check-thumb"/);
     }
   }
 });
@@ -170,10 +209,10 @@ test('history uses the selected group and account and opens only the chosen roun
   const [history] = content.children;
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
   assert.doesNotMatch(history.innerHTML, /<caption>|<old>|<svg>/);
-  assert.deepEqual([...history.innerHTML.matchAll(/<th>([^<]+)<\/th>/g)].map((m) => m[1]),
-    ['检测时间', '请求模型', '指纹识别', '库内置信度', '题库检测', '累计耗时', '操作']);
-  assert.match(history.innerHTML, /08:00 · 手动<\/td>\s*<td>&lt;old&gt;<\/td>/);
-  assert.match(history.innerHTML, /旧题 &lt;old&gt;<br><button[^>]+data-action="preview" data-index="0">查看预览/);
+  assert.match(history.innerHTML, /<ul class="check-results" aria-label="账户检测历史">/);
+  assert.match(history.innerHTML, /08:00 · 手动<\/strong>/);
+  assert.match(history.innerHTML, /<dt>请求模型<\/dt><dd>&lt;old&gt;<\/dd>/);
+  assert.match(history.innerHTML, /旧题 &lt;old&gt;<br><div class="check-thumb" data-preview="55">/);
   assert.match(history.innerHTML, /data-action="detail"/);
   content.scrollTop = 120;
   for (const args of [['preview', '0'], []]) {
@@ -305,8 +344,8 @@ test('history summarizes retries once and keeps individual attempts in the selec
   await list.trigger('click', selectRow('history'));
   assert.equal(requests[1], '/api/v1/monitor/checks?group_id=9&account_id=1');
   const [history] = element('#checkContent').children;
-  assert.match(history.innerHTML, /<th>累计耗时<\/th>/);
-  assert.match(history.innerHTML, />0\.6s<\/td>/);
+  assert.match(history.innerHTML, /<dt>累计耗时<\/dt>/);
+  assert.match(history.innerHTML, />0\.6s<\/dd>/);
   assert.match(history.innerHTML, /重试成功 · 匹配/);
   assert.match(history.innerHTML, /check-failed">题 &lt;1&gt;<br>最终失败/);
   assert.doesNotMatch(history.innerHTML, /次尝试|连接超时|<details|<1>|<x>|data-action="preview"/);
@@ -337,11 +376,11 @@ test('history repeats the model and question per round and distinguishes ranking
   const [history] = content.children;
   const source = history.innerHTML;
   assert.match(element('#checkTime').textContent, /最近 5 次/);
-  assert.equal(source.match(/<tr data-index=/g).length, 5);
-  assert.equal(source.match(/<td>Model &lt;x&gt;<\/td>/g).length, 5);
-  assert.equal(source.match(/风车 &lt;svg&gt;/g).length, 4);
-  assert.match(source, /check-complete">匹配 · Model &lt;x&gt;<\/td>\s*<td[^>]*>80\.00%/);
-  assert.match(source, /check-review">仅排名<\/td>\s*<td[^>]*>—/);
+  assert.equal(source.match(/<li data-index=/g).length, 5);
+  assert.equal(source.match(/<dd>Model &lt;x&gt;<\/dd>/g).length, 4);
+  assert.equal(source.match(/>风车 &lt;svg&gt;</g).length, 4);
+  assert.match(source, /check-complete">匹配 · Model &lt;x&gt;<\/dd>\s*<dt>库内置信度<\/dt><dd>80\.00%/);
+  assert.match(source, /check-review">仅排名<\/dd>\s*<dt>库内置信度<\/dt><dd>—/);
   assert.match(source, /check-review">风车 &lt;svg&gt;<br>无预览/);
   assert.match(source, /check-active">等待重试/);
   assert.match(source, /check-active">风车 &lt;svg&gt;<br>执行中/);
@@ -350,7 +389,8 @@ test('history repeats the model and question per round and distinguishes ranking
   assert.match(source, /已跳过 · 停用 &lt;x&gt;/);
   assert.doesNotMatch(source, /<caption|次尝试|<x>|<svg>|<iframe/);
   assert.deepEqual([...source.matchAll(/data-action="preview" data-index="(\d+)">([^<]+)/g)].map((m) => m.slice(1)),
-    [['0', '查看预览'], ['1', '风车 &lt;svg&gt;'], ['2', '钟表']]);
+    [['1', '风车 &lt;svg&gt;'], ['2', '钟表']]);
+  assert.deepEqual([...source.matchAll(/data-preview="(\d+)"/g)].map((m) => m[1]), ['61', '61']);
   for (const [index, id] of [['1', 61], ['2', 88]]) {
     clickHistory(history, '3', 'preview', index);
     const [frame] = content.children;

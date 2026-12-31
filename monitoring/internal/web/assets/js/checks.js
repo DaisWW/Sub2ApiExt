@@ -13,7 +13,6 @@ const confidenceThreshold = 0.75;
 const statuses = { queued: '排队中', running: '执行中', completed: '已完成', failed: '请求失败', incomplete: '未完成', interrupted: '已中断', cancelled: '已取消', skipped: '已跳过' };
 const verdicts = { match: '匹配', mismatch: '型号不同', unknown: '库内未收录', low: '低置信度', abnormal: '样本异常' };
 const marks = { pass: '人工通过', fail: '人工未通过', review: '人工待复核' };
-const resultHeaders = '<th>请求模型</th><th>指纹识别</th><th>库内置信度</th><th>题库检测</th><th>累计耗时</th><th>操作</th>';
 
 function resultState(result, valid) {
   if (result.status === 'queued' || result.status === 'running' || result.status === 'waiting_retry') return 'active';
@@ -112,11 +111,17 @@ function previewLink(index, label = '查看预览') {
   return `<button class="check-link" data-action="preview" data-index="${index}">${esc(label)}</button>`;
 }
 
-function questionResult(q, index) {
+function thumbnail(q, index) {
+  return `<div class="check-thumb" data-preview="${Number(q.preview_id)}">
+    <button data-action="preview" data-index="${index}" aria-label="放大预览 · ${esc(q.name)}">放大 ↗</button>
+  </div>`;
+}
+
+function questionResult(q, index, inline = false) {
   let label;
   if (q.status === 'completed') {
     if (q.format === 'html') {
-      label = q.preview_id ? previewLink(index) : '无预览';
+      label = !q.preview_id ? '无预览' : inline ? thumbnail(q, index) : previewLink(index);
     } else {
       label = q.characters ? `${esc(q.characters)} 字符` : '无正文 · 0 字符';
       if (q.format === 'json') label += q.json_valid ? ' · JSON 可解析' : ' · JSON 无法解析';
@@ -127,34 +132,40 @@ function questionResult(q, index) {
   return label + (q.mark ? `<small>${esc(marks[q.mark])}</small>` : '');
 }
 
-function questionSummary({ questions, completed }, history) {
-  if (!questions.length) return '—';
-  if (questions.length === 1) return `${esc(questions[0].name)}<br>${questionResult(questions[0], 0)}`;
+function questionSummary({ questions, completed }) {
+  if (questions.length === 1) return `${esc(questions[0].name)}<br>${questionResult(questions[0], 0, true)}`;
   const summary = `已完成 ${completed}/${questions.length} 题${retryNotes(questions)}`;
-  if (!history) return summary;
+  const first = questions.findIndex(canPreview);
+  if (first < 0) return summary;
   const links = questions.map((q, i) => canPreview(q) ? previewLink(i, q.name) : '').join('');
-  return links ? `${summary}<br>${links}` : summary;
+  return `${summary}<br>${links}${thumbnail(questions[first], first)}`;
 }
 
-function resultCells(a, summary, history = false) {
-  const model = `<td>${esc(a.model || '—')}</td>`;
-  if (a.skipped) return model + `<td colspan="4" class="muted">已跳过 · ${esc(a.skipped)}</td>`;
-  const { fpState, questionsState, matches, elapsed } = summary;
+function resultBlock(a, summary) {
+  if (a.skipped) return `<p class="check-note">已跳过 · ${esc(a.skipped)}</p>`;
+  const { fpState, questionsState, matches, elapsed, questions } = summary;
   const fps = a.fingerprints || [];
   const fingerprint = fps.length > 1 ? `${matches}/${fps.length} 轮匹配${retryNotes(fps)}`
     : fps.length ? esc(fingerprintLabel(fps[0])) : '—';
-  return `${model}<td data-label="指纹" class="check-${fpState || 'skipped'}">${fingerprint}</td>
-    <td data-label="置信度">${fps.length > 1 ? '分轮查看' : confidence(fps[0]?.probability)}</td>
-    <td data-label="题目" class="check-${questionsState || 'skipped'}">${questionSummary(summary, history)}</td>
-    <td data-label="耗时">${elapsed ? formatMs(elapsed) : '—'}</td>`;
+  return `<div class="check-body">
+    <dl class="check-facts">
+      <dt>请求模型</dt><dd>${esc(a.model || '—')}</dd>
+      <dt>指纹识别</dt><dd class="check-${fpState || 'skipped'}">${fingerprint}</dd>
+      <dt>库内置信度</dt><dd>${fps.length > 1 ? '分轮查看' : confidence(fps[0]?.probability)}</dd>
+      <dt>累计耗时</dt><dd>${elapsed ? formatMs(elapsed) : '—'}</dd>
+    </dl>
+    ${questions.length ? `<div class="check-question check-${questionsState}">${questionSummary(summary)}</div>` : ''}
+  </div>`;
 }
 
-function accountRow(a, summary) {
-  return `<tr data-account="${esc(a.account_id)}">
-    <td><strong>${esc(a.name)}</strong><small>#${esc(a.account_id)}</small>${reference(a)}</td>
-    ${resultCells(a, summary)}
-    <td><button class="check-link" data-action="detail">详情</button> <button class="check-link" data-action="history">历史</button></td>
-  </tr>`;
+function accountCard(a, summary) {
+  return `<li data-account="${esc(a.account_id)}">
+    <div class="check-heading">
+      <strong>${esc(a.name)} <span>#${esc(a.account_id)}</span></strong>
+      <div><button class="check-link" data-action="detail">详情</button> <button class="check-link" data-action="history">历史</button></div>
+    </div>
+    ${resultBlock(a, summary)}${reference(a)}
+  </li>`;
 }
 
 function detail(a) {
@@ -191,7 +202,7 @@ function renderGroup(g, round, open, model, status) {
     if (summary.allMatched) matched++;
     questions += summary.questions.length;
     completed += summary.completed;
-    if ((!model || model === a.model) && (!status || status === summary.state)) rows.push(accountRow(a, summary));
+    if ((!model || model === a.model) && (!status || status === summary.state)) rows.push(accountCard(a, summary));
   }
   const { review, failed, skipped } = counts;
   const done = all.length - counts.active;
@@ -214,9 +225,7 @@ function renderGroup(g, round, open, model, status) {
       <span>显示 ${rows.length} / ${all.length} 个账户</span>
       ${g.rounds?.length > 1 ? `<label>检测批次 <select>${rounds}</select></label>` : ''}
     </div>
-    ${rows.length ? `<div class="check-table"><table>
-      <thead><tr><th>账户</th>${resultHeaders}</tr></thead>
-      <tbody>${rows.join('')}</tbody></table></div>`
+    ${rows.length ? `<ul class="check-results" aria-label="账户检测结果">${rows.join('')}</ul>`
     : `<p class="check-note">${all.length ? '没有符合筛选条件的账户' : round ? '本轮没有可检测的账户' : '当前没有检测记录'}</p>`}
   </details>`;
 }
@@ -254,7 +263,7 @@ export class ChecksPanel {
       if (!target.dataset.action) return;
       const group = this.#groups.find((g) => String(g.group_id) === target.closest('details').dataset.group);
       const round = this.#round(group);
-      const account = round.accounts.find((a) => String(a.account_id) === target.closest('tr').dataset.account);
+      const account = round.accounts.find((a) => String(a.account_id) === target.closest('[data-account]').dataset.account);
       if (target.dataset.action === 'history') return showHistory(group.group_id, account);
       if (target.dataset.action === 'preview') showPreview(round.at, account, questionsOf(account)[target.dataset.index]);
       else showDetail(group.group_id, round.at, account);
@@ -264,7 +273,9 @@ export class ChecksPanel {
       $('#checkDialog').oncancel = null;
       $('#checkContent').replaceChildren();
       $('#checkContent').onclick = null;
+      watchThumbnails($('#checkList'));
     });
+    document.addEventListener('visibilitychange', () => watchThumbnails($('#checkDialog').open ? $('#checkContent') : $('#checkList')));
   }
 
   #changeDate() {
@@ -272,6 +283,7 @@ export class ChecksPanel {
     this.#selected.clear();
     this.#html = '';
     $('#checkList').replaceChildren();
+    watchThumbnails(null);
     void this.load();
   }
 
@@ -311,11 +323,15 @@ export class ChecksPanel {
     const html = groups.map((g, index) => renderGroup(g, this.#round(g),
       this.#open.get(String(g.group_id)) ?? index === 0, model, status)).join('') ||
       '<div class="empty-state">暂无定时检测计划</div>';
-    if (html !== this.#html) $('#checkList').innerHTML = this.#html = html;
+    if (html !== this.#html) {
+      $('#checkList').innerHTML = this.#html = html;
+      if (!$('#checkDialog').open) watchThumbnails($('#checkList'));
+    }
   }
 }
 
 function openDialog(at, a, title, onBack) {
+  watchThumbnails(null);
   const dialog = $('#checkDialog');
   const close = $('#closeCheck');
   close.title = onBack ? '返回上一级' : '关闭检测详情';
@@ -333,14 +349,41 @@ function openDialog(at, a, title, onBack) {
   return content;
 }
 
-function showPreview(at, a, q, onBack) {
-  const content = openDialog(at, a, q.name + ' · 预览', onBack);
+function previewFrame(id, title) {
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.referrerPolicy = 'no-referrer';
-  frame.title = $('#checkTitle').textContent;
-  frame.src = endpoint + '/preview/' + Number(q.preview_id);
-  content.replaceChildren(frame);
+  frame.title = title;
+  frame.src = endpoint + '/preview/' + Number(id);
+  return frame;
+}
+
+// Remove offscreen documents so their animation loops stop, even in long histories.
+let thumbnailObserver;
+function watchThumbnails(root) {
+  thumbnailObserver?.disconnect();
+  thumbnailObserver?.takeRecords();
+  document.querySelectorAll('.check-thumb iframe').forEach((frame) => frame.remove());
+  if (!root || document.hidden) return;
+  thumbnailObserver ??= new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      const current = target.querySelector('iframe');
+      if (!isIntersecting) {
+        current?.remove();
+      } else if (!current) {
+        const frame = previewFrame(target.dataset.preview, '题目缩略预览');
+        frame.inert = true;
+        frame.tabIndex = -1;
+        target.prepend(frame);
+      }
+    }
+  });
+  root.querySelectorAll('.check-thumb').forEach((thumb) => thumbnailObserver.observe(thumb));
+}
+
+function showPreview(at, a, q, onBack) {
+  const content = openDialog(at, a, q.name + ' · 预览', onBack);
+  content.replaceChildren(previewFrame(q.preview_id, $('#checkTitle').textContent));
 }
 
 function showDetail(groupID, at, a, backToHistory) {
@@ -371,24 +414,24 @@ function historyConfidence(history) {
   </div>`;
 }
 
-function historyTable(history) {
-  const rows = history.map(({ at, manual, accounts: [account] }, index) => {
+function historyList(history) {
+  const cards = history.map(({ at, manual, accounts: [account] }, index) => {
     const when = time(at) + (manual ? ' · 手动' : '');
-    return `<tr data-index="${index}">
-      <td>${when}</td>
-      ${resultCells(account, accountSummary(account), true)}
-      <td><button class="check-link" data-action="detail" aria-label="${when} 详情">详情</button></td>
-    </tr>`;
+    return `<li data-index="${index}">
+      <div class="check-heading">
+        <strong>${when}</strong>
+        <button class="check-link" data-action="detail" aria-label="${when} 详情">详情</button>
+      </div>
+      ${resultBlock(account, accountSummary(account))}
+    </li>`;
   });
-  return `<table aria-label="账户检测历史">
-    <thead><tr><th>检测时间</th>${resultHeaders}</tr></thead>
-    <tbody>${rows.join('')}</tbody></table>`;
+  return `<ul class="check-results" aria-label="账户检测历史">${cards.join('')}</ul>`;
 }
 
 async function showHistory(groupID, a) {
   const content = openDialog(null, a, '账户历史');
   const list = document.createElement('div');
-  list.className = 'check-table check-history';
+  list.className = 'check-history';
   list.textContent = '正在读取检测历史…';
   content.replaceChildren(list);
   try {
@@ -399,18 +442,20 @@ async function showHistory(groupID, a) {
       list.textContent = '暂无检测历史';
       return;
     }
-    list.innerHTML = historyConfidence(history) + historyTable(history);
+    list.innerHTML = historyConfidence(history) + historyList(history);
+    watchThumbnails(list);
     const caption = `北京时间 · 最近 ${history.length} 次检测`;
     $('#checkTime').textContent = caption;
     list.onclick = ({ target }) => {
-      const row = target.closest('tr[data-index]');
-      if (!row) return;
-      const { at, accounts: [account] } = history[row.dataset.index];
+      const card = target.closest('li[data-index]');
+      if (!card) return;
+      const { at, accounts: [account] } = history[card.dataset.index];
       const scrollTop = content.scrollTop;
       const back = () => {
         openDialog(null, a, '账户历史').replaceChildren(list);
         $('#checkTime').textContent = caption;
         content.scrollTop = scrollTop;
+        watchThumbnails(list);
         target.focus?.({ preventScroll: true });
       };
       const { action, index } = target.dataset;
